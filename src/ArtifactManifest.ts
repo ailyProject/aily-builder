@@ -1,4 +1,5 @@
 import { createHash } from 'crypto';
+import { mergeLegacyEsp32Flash } from './Esp32LegacyFlash';
 import { createReadStream } from 'fs';
 import fs from 'fs-extra';
 import path from 'path';
@@ -79,9 +80,9 @@ export interface Esp32BuildEnvironment {
     source: 'esp32-arduino-libs/esp_idf_version.h';
   };
   toolchain: {
-    name: 'esp-x32' | 'esp-rv32';
+    name: 'esp-x32' | 'esp-rv32' | 'xtensa-esp32s3-elf-gcc';
     version: string;
-    source: 'toolVersions.esp-x32' | 'toolVersions.esp-rv32';
+    source: 'toolVersions.esp-x32' | 'toolVersions.esp-rv32' | 'toolVersions.xtensa-esp32s3-elf-gcc';
   };
 }
 
@@ -864,15 +865,15 @@ async function createEsp32BuildEnvironment(
     throw new Error('ESP32 Artifact requires platform.version for Arduino Core.');
   }
   if (!target.mcu) throw new Error('ESP32 Artifact requires a concrete MCU.');
-  const toolchains = (['esp-x32', 'esp-rv32'] as const)
+  const toolchains = (['esp-x32', 'esp-rv32', 'xtensa-esp32s3-elf-gcc'] as const)
     .map((name) => ({ name, version: toolVersions[name]?.trim() }))
     .filter((toolchain): toolchain is {
-      name: 'esp-x32' | 'esp-rv32';
+      name: 'esp-x32' | 'esp-rv32' | 'xtensa-esp32s3-elf-gcc';
       version: string;
     } => Boolean(toolchain.version));
-  if (toolchains.length !== 1) {
+  if (toolchains.length !== 1 || (toolchains[0].name === 'xtensa-esp32s3-elf-gcc' && target.mcu !== 'esp32s3')) {
     throw new Error(
-      'ESP32 Artifact requires exactly one compiler toolchain in toolVersions: esp-x32 or esp-rv32.',
+      'ESP32 Artifact requires one supported compiler toolchain for this MCU in toolVersions.',
     );
   }
   const [toolchain] = toolchains;
@@ -922,6 +923,7 @@ async function createEsp32FlashLayout(
   files: ArtifactFile[],
   platformProperties: Record<string, string>,
   mergedFlash: ArtifactFile,
+  uploadOffsets?: Map<Esp32FlashSegmentRole, number>,
 ): Promise<Esp32FlashLayout> {
   if (!target.mcu) throw new Error('ESP32 flash layout requires a concrete MCU.');
   const mode = platformProperties['build.flash_mode']?.trim().toLowerCase();
@@ -945,7 +947,7 @@ async function createEsp32FlashLayout(
   if (mergedFlash.sizeBytes > deviceSizeBytes) {
     throw new Error('ESP32 merged image exceeds the resolved flash device size.');
   }
-  const offsets = parseEsp32MergeOffsets(platformProperties);
+  const offsets = uploadOffsets ?? parseEsp32MergeOffsets(platformProperties);
   const fileRoles: Record<Esp32FlashSegmentRole, ArtifactFileRole> = {
     bootloader: 'bootloader',
     'partition-table': 'partitions',
@@ -1242,12 +1244,21 @@ export async function emitSimulationArtifactManifest(
     throw new Error('Simulation Artifact exceeds the 64-file browser transport limit.');
   }
 
+  const platformProperties = options.platformProperties ?? {};
+  let uploadOffsets: Map<Esp32FlashSegmentRole, number> | undefined;
+  if (target.mcu === 'esp32s3' && options.toolVersions?.['xtensa-esp32s3-elf-gcc']
+      && !platformProperties['recipe.hooks.objcopy.postobjcopy.3.pattern_args']
+      && !platformProperties['recipe.hooks.objcopy.postobjcopy.3.pattern']) {
+    if (!options.sdkPath) throw new Error('Legacy ESP32 Artifact requires the installed SDK.');
+    uploadOffsets = await mergeLegacyEsp32Flash(platformProperties, buildRoot, options.sdkPath, files,
+      parseStorageSize(platformProperties['build.flash_size'], 'ESP32 build.flash_size'));
+    files = await collectArtifactFiles(buildRoot);
+  }
   const primaryFile = choosePrimaryFile(buildRoot, files, options.primaryOutputPath);
   const mergedFlash = files.find((file) => file.role === 'merged-flash');
   if (target.architecture === 'esp32' && !mergedFlash) {
     throw new Error('ESP32 Artifact requires a merged flash image.');
   }
-  const platformProperties = options.platformProperties ?? {};
   const flashLayout = target.architecture === 'esp32' && mergedFlash
     ? await createEsp32FlashLayout(
         buildRoot,
@@ -1255,6 +1266,7 @@ export async function emitSimulationArtifactManifest(
         files,
         platformProperties,
         mergedFlash,
+        uploadOffsets,
       )
     : undefined;
   const buildEnvironment = target.architecture === 'esp32'
