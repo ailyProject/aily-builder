@@ -24,7 +24,7 @@ async function fixture(t: any) {
   t.after(async () => { for (const key of Object.keys(process.env)) if (!(key in old)) delete process.env[key]; Object.assign(process.env, old); await fs.remove(root); });
   const write = async (relative: string, bytes: string) => { const filename = path.join(source, relative); await fs.outputFile(filename, bytes); return filename; };
   const config = { platform: {}, fqbnParsed: { package: 'synthetic' } };
-  const analyze = () => new DependencyAnalyzer(new Logger()).preprocess(config);
+  const analyze = (platform = config.platform) => new DependencyAnalyzer(new Logger()).preprocess({ ...config, platform });
   return { root, source, build, entry, write, analyze };
 }
 
@@ -247,4 +247,46 @@ test('one Compiler instance reselects its original entry on stale refresh and cu
   await f.write('entry.cpp', 'int main() { return 3; }\n');
   await run(first, 3); assert.equal(parses, 2);
   await run(saved.at(-1), 3); assert.equal(parses, 2, 'current preprocess remains reusable after SKETCH_PATH was generated');
+});
+
+test('C++ operator names follow the including translation unit across library indexes', async t => {
+  const f = await fixture(t);
+  const libraries = path.join(f.root, 'libraries');
+  const header = (name: string, contents: string) =>
+    fs.outputFile(path.join(libraries, name, 'src', name + '.h'), contents);
+  process.env.LIBRARIES_PATH = libraries;
+  await header('Mixed', '#include <Shared.h>\n');
+  await header('Shared', '#if not +1\n#include <FromC.h>\n#else\n#include <FromCpp.h>\n#endif\n');
+  await header('FromC', '#pragma once\n');
+  await header('FromCpp', '#pragma once\n');
+  await f.write('entry.cpp', '#if defined(A) or not defined(B)\n#include <Mixed.h>\n#endif\n');
+  const names = async () => (await f.analyze()).map((dep: {name: string}) => dep.name);
+  for (let pass = 0; pass < 2; pass++) {
+    const deps = await names();
+    assert(deps.includes('FromCpp'));
+    assert(!deps.includes('FromC'));
+  }
+  await f.write('other.c', '#include <Mixed.h>\n');
+  for (let pass = 0; pass < 2; pass++) {
+    const deps = await names();
+    assert(deps.includes('FromC') && deps.includes('FromCpp'));
+  }
+});
+
+test('C++ operator-name settings follow the final compiler switch on repeated builds', async t => {
+  const f = await fixture(t);
+  const libs = path.join(f.root, 'libraries');
+  process.env.LIBRARIES_PATH = libs;
+  for (const name of ['Enabled', 'Disabled']) {
+    await fs.outputFile(path.join(libs, name, 'src', name + '.h'), '#pragma once\n');
+  }
+  await f.write('entry.cpp', '#if not +1\n#include <Disabled.h>\n#else\n#include <Enabled.h>\n#endif\n');
+  for (const [flags, expected] of [
+    ['-foperator-names -fno-operator-names', 'Disabled'],
+    ['-fno-operator-names -foperator-names', 'Enabled'],
+    ['-fno-operator-names', 'Disabled'],
+  ]) {
+    const deps = await f.analyze({ 'recipe.cpp.o.pattern': 'c++ ' + flags });
+    assert.deepEqual(deps.filter(d => ['Enabled', 'Disabled'].includes(d.name)).map(d => d.name), [expected]);
+  }
 });

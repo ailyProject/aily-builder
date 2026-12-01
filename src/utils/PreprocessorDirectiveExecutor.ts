@@ -45,6 +45,7 @@ export interface PreprocessorExecutionDiagnostic {
 }
 
 export interface DirectiveExecutionOptions {
+    cppOperatorNames?: boolean;
     /** Runs synchronously at the include location. */
     onInclude?: (includePath: string, event: PreprocessorIncludeEvent) => void;
     onPragmaOnce?: (location: DirectiveSourceLocation) => void;
@@ -389,7 +390,7 @@ export function executeDirectiveTape(
             requireFallback('indeterminate-condition', expandedBuiltins.reason, directiveIndex);
             return null;
         }
-        const result = new ExpressionEvaluator(defines).evaluateDetailed(expandedBuiltins.expression);
+        const result = new ExpressionEvaluator(defines, options.cppOperatorNames).evaluateDetailed(expandedBuiltins.expression);
         if (result.kind === 'indeterminate') {
             // Unsupported conditions around ordinary declarations/data cannot
             // change the dependency graph or macro state, so skipping that

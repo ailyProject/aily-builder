@@ -452,10 +452,16 @@ function parseCharacterLiteral(text: string): PPInteger | null {
     return normalizeInteger(value, false);
 }
 
+// C++ alternate tokens have the precedence of their symbolic spelling.
+const CPP_OPERATORS = new Map(Object.entries({
+    and: '&&', or: '||', not: '!', bitand: '&', bitor: '|', xor: '^',
+    compl: '~', not_eq: '!=', and_eq: '&=', or_eq: '|=', xor_eq: '^='
+}));
+
 class Lexer {
     private index = 0;
 
-    constructor(private expression: string) {}
+    constructor(private expression: string, private cppOperatorNames: boolean) {}
 
     tokenize(): Token[] {
         const tokens: Token[] = [];
@@ -487,7 +493,8 @@ class Lexer {
 
             if (/[A-Za-z_]/.test(this.expression[this.index])) {
                 const match = this.expression.slice(this.index).match(/^[A-Za-z_][A-Za-z0-9_]*/)!;
-                tokens.push({ type: 'identifier', text: match[0] });
+                const operator = this.cppOperatorNames && CPP_OPERATORS.get(match[0]);
+                tokens.push(operator ? { type: 'operator', text: operator } : { type: 'identifier', text: match[0] });
                 this.index += match[0].length;
                 continue;
             }
@@ -674,7 +681,7 @@ function evaluateNode(node: ExpressionNode): PPInteger | null {
 export class ExpressionEvaluator {
     private definedRegex = /\bdefined\b\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)|\bdefined\b\s+([A-Za-z_][A-Za-z0-9_]*)/g;
 
-    constructor(private definedMacros: Map<string, MacroDefinition>) {}
+    constructor(private definedMacros: Map<string, MacroDefinition>, private cppOperatorNames = false) {}
 
     evaluate(conditionText: string): boolean {
         const result = this.evaluateDetailed(conditionText);
@@ -696,7 +703,7 @@ export class ExpressionEvaluator {
             console.log(`[DEBUG] expanded: ${expanded}`);
         }
 
-        const tree = new Parser(new Lexer(expanded).tokenize()).parse();
+        const tree = new Parser(new Lexer(expanded, this.cppOperatorNames).tokenize()).parse();
         if (!tree) {
             return {
                 kind: 'indeterminate',

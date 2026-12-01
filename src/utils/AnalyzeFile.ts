@@ -27,6 +27,7 @@ export type AnalysisDiagnostic =
     | PreprocessorExecutionDiagnostic;
 
 export interface AnalysisOptions {
+    cppOperatorNames?: boolean;
     throwOnError?: boolean;
     /**
      * Runs synchronously at the include location. Nested files may mutate the
@@ -79,6 +80,7 @@ export function analyzeDirectiveTapeWithDefines(
         onInclude: (includePath, event) => options.onInclude?.(includePath, event),
         onPragmaOnce: () => options.onPragmaOnce?.(),
         onDiagnostic: diagnostic => options.onDiagnostic?.(diagnostic),
+        cppOperatorNames: options.cppOperatorNames,
         hasInclude: options.hasInclude
     });
     for (const diagnostic of tape.diagnostics) {

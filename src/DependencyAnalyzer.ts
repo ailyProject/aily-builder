@@ -15,7 +15,7 @@ import {
   scanPreprocessorDirectives
 } from './utils/PreprocessorDirectiveScanner';
 import type { MacroDefinition } from './utils/PreprocessorExpression';
-import { LibraryIndexCache, LibraryIndexBuildResult, LibraryIndexResult } from './LibraryIndexCache';
+import { type IncludeLanguage, type IncludesByLanguage, LibraryIndexCache, LibraryIndexBuildResult, LibraryIndexResult } from './LibraryIndexCache';
 import {
   collectGeneratedSketchSources,
   GENERATED_SKETCH_DEPENDENCY_NAME,
@@ -144,7 +144,17 @@ export function extractBuildMacrosFromSketchContent(content: string): string[] {
   return macros;
 }
 
+function includeLanguage(filename: string, headerLanguage: IncludeLanguage = 'cpp'): IncludeLanguage {
+  switch (path.extname(filename)) {
+    case '.c': case '.s': case '.S': return 'c';
+    case '.h': return headerLanguage;
+    default: return 'cpp';
+  }
+}
+
 export class DependencyAnalyzer {
+  private readonly indexedLanguages = new Map<string, Set<IncludeLanguage>>();
+  private cppOperatorNames = true;
   private logger: Logger;
   private dependencyList: Map<string, Dependency>
   // private processedFiles: Set<string>;
@@ -181,6 +191,10 @@ export class DependencyAnalyzer {
     // A DependencyAnalyzer instance can be reused by callers. Analysis state belongs to
     // one preprocess session and must never leak into the next project/configuration.
     this.dependencyList.clear();
+    this.indexedLanguages.clear();
+    const cppRecipe = String(arduinoConfig.platform?.['recipe.cpp.o.pattern'] || arduinoConfig.platform?.['compiler.cpp.flags'] || '');
+    const flags = cppRecipe.match(/(?:^|[\s"'])-f(?:no-)?operator-names(?=[\s"']|$)/g);
+    this.cppOperatorNames = !flags?.pop()?.includes('-fno-operator-names');
     this.macroDefinitions.clear();
     for (const [name, macroDefinition] of this.configuredMacros) {
       this.macroDefinitions.set(name, { ...macroDefinition });
@@ -268,16 +282,17 @@ export class DependencyAnalyzer {
 
     // 5. 递归分析依赖，resolveA用于确定是否处理预编译库
     let resolveA = arduinoConfig.platform['compiler.libraries.ldflags'] ? true : false;
-    await this.resolveDependencies(mainIncludeFiles, resolveA);
+    await this.resolveDependencies(mainIncludeFiles, includeLanguage(sketchPath), resolveA);
 
     for (const generatedSource of [...userSketchSources, ...generatedSketchSources]) {
       const translationUnitMacros = new Map(generatedSourceMacros);
       const includeFiles = userSketchSources.includes(generatedSource)
         ? await this.analyzeSketchTranslationUnit(generatedSource, translationUnitMacros)
         : await analyzeFile(generatedSource, translationUnitMacros, {
+          cppOperatorNames: this.cppOperatorNames && includeLanguage(generatedSource) === 'cpp',
           hasInclude: includePath => this.canResolveKnownInclude(includePath, generatedSource)
         });
-      await this.resolveDependencies(includeFiles, resolveA, 0, 10, translationUnitMacros);
+      await this.resolveDependencies(includeFiles, includeLanguage(generatedSource), resolveA, 0, 10, translationUnitMacros);
     }
 
     return Array.from(this.dependencyList.values());
@@ -311,6 +326,7 @@ export class DependencyAnalyzer {
       active.add(filename);
       try {
         analyzeDirectiveTapeWithDefines(scanPreprocessorDirectives(fs.readFileSync(filename)), macros, {
+          cppOperatorNames: this.cppOperatorNames && includeLanguage(sourceFile) === 'cpp',
           onPragmaOnce: () => once.add(filename),
           hasInclude: include => !!localInclude(include, filename) || this.canResolveKnownInclude(include, filename),
           onInclude: include => {
@@ -644,7 +660,7 @@ export class DependencyAnalyzer {
    * @param depth 当前递归深度，默认为0
    * @param maxDepth 最大递归深度，默认为10
    */
-  private async resolveDependencies(includeFiles: string[], resolveA = false, depth: number = 0, maxDepth: number = 10, macroDefinitions = this.macroDefinitions): Promise<void> {
+  private async resolveDependencies(includeFiles: string[], language: IncludeLanguage, resolveA = false, depth: number = 0, maxDepth: number = 10, macroDefinitions = this.macroDefinitions): Promise<void> {
     // 检查递归深度限制
     if (depth >= maxDepth) {
       this.logger.debug(`Reached maximum recursion depth (${maxDepth}) while resolving dependencies`);
@@ -663,10 +679,14 @@ export class DependencyAnalyzer {
         const libraryObject = this.libraryMap.get(includeFile)
         this.logger.debug(`Found library for ${includeFile}: ${libraryObject.name}`);
 
-        if (this.dependencyList.has(libraryObject.name)) {
+        const visited = this.indexedLanguages.get(libraryObject.name);
+        if (visited?.has(language) || (!visited && this.dependencyList.has(libraryObject.name))) {
           continue;
         }
-        const libraryIndex = await this.applyLibraryIndex(libraryObject, macroDefinitions);
+        const languages = visited ?? new Set<IncludeLanguage>();
+        languages.add(language);
+        this.indexedLanguages.set(libraryObject.name, languages);
+        const libraryIndex = await this.applyLibraryIndex(libraryObject, macroDefinitions, language);
         this.dependencyList.set(libraryObject.name, libraryObject);
 
         // 读取libraryObject.path下的所有.a文件
@@ -682,27 +702,30 @@ export class DependencyAnalyzer {
           }
         }
 
-        await this.resolveDependencies(libraryIndex.includeFiles, resolveA, depth + 1, maxDepth, libraryIndex.macroDefinitions || macroDefinitions)
+        for (const childLanguage of ['c', 'cpp'] as const) {
+          const childIncludes = libraryIndex.includesByLanguage?.[childLanguage] ?? [];
+          await this.resolveDependencies(childIncludes, childLanguage, resolveA, depth + 1, maxDepth, libraryIndex.macroDefinitions || macroDefinitions);
+        }
       } else {
         this.logger.verbose(`Not found ${includeFile}`);
       }
     }
   }
 
-  private async applyLibraryIndex(libraryObject: Dependency, macroDefinitions: Map<string, MacroDefinition>): Promise<LibraryIndexResult> {
+  private async applyLibraryIndex(libraryObject: Dependency, macroDefinitions: Map<string, MacroDefinition>, language: IncludeLanguage): Promise<LibraryIndexResult> {
     const index = await this.libraryIndexCache.getOrCreate(
       libraryObject.name,
       libraryObject.path,
       macroDefinitions,
-      () => this.buildLibraryIndex(libraryObject, macroDefinitions),
-      this.platformContextKey
+      () => this.buildLibraryIndex(libraryObject, macroDefinitions, language),
+      JSON.stringify([this.platformContextKey, language, this.cppOperatorNames])
     );
 
     libraryObject.includes = index.sourceFiles;
     return index;
   }
 
-  private async buildLibraryIndex(libraryObject: Dependency, macroDefinitions: Map<string, MacroDefinition>): Promise<LibraryIndexBuildResult> {
+  private async buildLibraryIndex(libraryObject: Dependency, macroDefinitions: Map<string, MacroDefinition>, language: IncludeLanguage): Promise<LibraryIndexBuildResult> {
     const macroDefinitionsCopy = new Map(macroDefinitions);
     const directiveTapeCache = new Map<string, PreprocessorDirectiveTape>();
     const getTape: DirectiveTapeProvider = (filePath: string) => {
@@ -719,16 +742,18 @@ export class DependencyAnalyzer {
       macroDefinitions,
       getTape
     );
-    const includeFiles = await this.analyzeLibraryIncludes(
+    const includesByLanguage = await this.analyzeLibraryIncludes(
       libraryObject.path,
       macroDefinitionsCopy,
       sourceFiles,
-      getTape
+      getTape,
+      language
     );
 
     return {
       sourceFiles,
-      includeFiles,
+      includeFiles: [...new Set([...includesByLanguage.c, ...includesByLanguage.cpp])],
+      includesByLanguage,
       macroDefinitions: macroDefinitionsCopy
     };
   }
@@ -737,8 +762,9 @@ export class DependencyAnalyzer {
     libraryPath: string,
     macroDefinitions: Map<string, MacroDefinition>,
     sourceFiles: string[],
-    getTape: DirectiveTapeProvider
-  ): Promise<string[]> {
+    getTape: DirectiveTapeProvider,
+    headerLanguage: IncludeLanguage
+  ): Promise<IncludesByLanguage> {
     let includeFilePaths: string[] = [];
     try {
       const libraryFiles = await glob('**/*.{h,hpp,cpp,c}', {
@@ -760,7 +786,7 @@ export class DependencyAnalyzer {
     }
 
     if (includeFilePaths.length === 0) {
-      return [];
+      return { c: [], cpp: [] };
     }
 
     const normalizeAbsolutePath = (filePath: string): string => this.normalizeAnalysisPath(filePath);
@@ -819,11 +845,12 @@ export class DependencyAnalyzer {
     const rootFiles = entryFiles.length > 0 ? entryFiles : includeFilePaths;
     const initialMacroDefinitions = new Map(macroDefinitions);
     const mergedMacroDefinitions = new Map(macroDefinitions);
-    const externalIncludes = new Set<string>();
+    const externalIncludes = { c: new Set<string>(), cpp: new Set<string>() };
 
     // Each source/public header is an independent translation unit. Local includes share
     // that unit's macro state and are analyzed synchronously at their include location.
     for (const rootFilePath of rootFiles) {
+      const language = includeLanguage(rootFilePath, headerLanguage);
       const translationUnitMacros = new Map(initialMacroDefinitions);
       const activeIncludeStack = new Set<string>();
       const onceFiles = new Set<string>();
@@ -837,6 +864,7 @@ export class DependencyAnalyzer {
         activeIncludeStack.add(normalizedFilePath);
         try {
           analyzeDirectiveTapeWithDefines(getTape(filePath), translationUnitMacros, {
+            cppOperatorNames: this.cppOperatorNames && language === 'cpp',
             onPragmaOnce: () => onceFiles.add(normalizedFilePath),
             allowIndeterminate: this.isPlatformHeaderPath(filePath),
             hasInclude: includePath => {
@@ -850,7 +878,7 @@ export class DependencyAnalyzer {
               if (resolvedPath) {
                 analyzeLocalFile(resolvedPath);
               } else if (!this.isPlatformHeaderPath(filePath)) {
-                externalIncludes.add(includePath);
+                externalIncludes[language].add(includePath);
               }
             }
           }, filePath);
@@ -870,7 +898,7 @@ export class DependencyAnalyzer {
       macroDefinitions.set(name, macroDefinition);
     }
 
-    return [...externalIncludes];
+    return { c: [...externalIncludes.c], cpp: [...externalIncludes.cpp] };
   }
 
   private getIncludeAnalysisPriority(filePath: string): number {
@@ -1061,6 +1089,7 @@ export class DependencyAnalyzer {
         activeIncludeStack.add(key);
         try {
           analyzeDirectiveTapeWithDefines(getTape(filePath), translationUnitMacros, {
+            cppOperatorNames: this.cppOperatorNames && includeLanguage(rootFile) === 'cpp',
             onPragmaOnce: () => onceFiles.add(key),
             allowIndeterminate: this.isPlatformHeaderPath(filePath),
             hasInclude: includePath => {
@@ -1722,7 +1751,7 @@ export class DependencyAnalyzer {
         const srcWrapperDep = this.libraryMap.get('__LIB_SrcWrapper');
         if (srcWrapperDep) {
           // 先解析库索引来扫描源文件
-          await this.applyLibraryIndex(srcWrapperDep, this.macroDefinitions);
+          await this.applyLibraryIndex(srcWrapperDep, this.macroDefinitions, 'cpp');
           // 将 SrcWrapper 库添加到依赖列表中
           this.dependencyList.set('SrcWrapper', srcWrapperDep);
           this.logger.info('Added SrcWrapper library for STM32 platform');

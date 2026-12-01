@@ -15,7 +15,7 @@ import { getAilyBuilderCacheDirectory } from './utils/CacheDirectory';
 import { toHostPathKey } from './utils/HostPlatform';
 
 const SCHEMA_VERSION = 3;
-export const DEPENDENCY_ANALYZER_VERSION = 'dependency-directive-tape-v2';
+export const DEPENDENCY_ANALYZER_VERSION = 'dependency-directive-tape-v3';
 const ANALYZER_VERSION = DEPENDENCY_ANALYZER_VERSION;
 const STAT_CONCURRENCY = 32;
 
@@ -32,7 +32,11 @@ interface CachedFileSnapshot {
   contentHash: string;
 }
 
+export type IncludeLanguage = 'c' | 'cpp';
+export type IncludesByLanguage = Record<IncludeLanguage, string[]>;
+
 interface CachedMacroIndex {
+  includesByLanguage?: IncludesByLanguage;
   includeFiles: string[];
   macroDeltas: Record<string, CachedMacroDefinition>;
   builtAt: string;
@@ -68,6 +72,7 @@ interface CachedSourceIndex {
 }
 
 export interface LibraryIndexBuildResult {
+  includesByLanguage?: IncludesByLanguage;
   sourceFiles: string[];
   includeFiles: string[];
   macroDefinitions?: Map<string, MacroDefinition>;
@@ -114,6 +119,7 @@ export class LibraryIndexCache {
         return {
           sourceFiles: this.toAbsolutePaths(libraryPath, sourceIndex.sourceFiles),
           includeFiles: macroIndex.includeFiles,
+          includesByLanguage: macroIndex.includesByLanguage,
           macroDefinitions: this.applyMacroDeltas(macroDefinitions, macroIndex.macroDeltas),
           cacheHit: true,
           fastFingerprint,
@@ -158,6 +164,7 @@ export class LibraryIndexCache {
       return {
         sourceFiles: this.toAbsolutePaths(libraryPath, sourceIndex.sourceFiles),
         includeFiles: macroIndex.includeFiles,
+        includesByLanguage: macroIndex.includesByLanguage,
         macroDefinitions: this.applyMacroDeltas(macroDefinitions, macroIndex.macroDeltas),
         cacheHit: true,
         fastFingerprint,
@@ -219,7 +226,7 @@ export class LibraryIndexCache {
     const hasSensitiveDelta = this.hasSensitiveMacroDelta(macroDefinitions, finalMacroDefinitions);
     if (!hasSensitiveDelta) {
       nextSourceIndex.macroIndexes[macroKey] = this.createMacroIndex(
-        built.includeFiles,
+        built,
         macroDefinitions,
         finalMacroDefinitions
       );
@@ -236,6 +243,7 @@ export class LibraryIndexCache {
     return {
       sourceFiles: built.sourceFiles,
       includeFiles: built.includeFiles,
+      includesByLanguage: built.includesByLanguage,
       macroDefinitions: built.macroDefinitions || macroDefinitions,
       cacheHit: false,
       fastFingerprint,
@@ -441,12 +449,13 @@ export class LibraryIndexCache {
   }
 
   private createMacroIndex(
-    includeFiles: string[],
+    built: LibraryIndexBuildResult,
     baseMacros: Map<string, MacroDefinition>,
     finalMacros: Map<string, MacroDefinition>
   ): CachedMacroIndex {
     return {
-      includeFiles: [...new Set(includeFiles)],
+      includeFiles: [...new Set(built.includeFiles)],
+      includesByLanguage: built.includesByLanguage,
       macroDeltas: this.serializeMacroDeltas(baseMacros, finalMacros),
       builtAt: new Date().toISOString()
     };
