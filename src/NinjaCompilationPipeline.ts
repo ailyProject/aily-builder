@@ -1,3 +1,5 @@
+import { collectSketchFiles, SKETCH_SOURCE_EXTENSIONS, USER_SKETCH_DEPENDENCY_NAME } from './SketchSources';
+import { collectArduinoSketchSources } from './ArduinoSketchSources';
 import fs from 'fs-extra';
 import path from 'path';
 import { execFile, spawn } from 'child_process';
@@ -20,6 +22,7 @@ import { isMacOSHost, isWindowsHost, toHostPathKey } from './utils/HostPlatform'
 import { detectWindowsGccDepfile } from './WindowsGccDepfile';
 import { RecipeExecutionResult, RecipeRunner, RecipeRunnerError } from './RecipeRunner';
 import { reportWindowsXtensaConfigFailure } from './XtensaCompilerRuntime';
+import type { BuildInputRecording } from './BuildInputRecord';
 import {
   collectGeneratedSketchSources,
   GENERATED_SKETCH_DEPENDENCY_NAME,
@@ -29,6 +32,7 @@ import {
 export interface NinjaPipelineOptions {
   dependencies: Dependency[];
   compileConfig: any;
+  inputRecording?: BuildInputRecording;
 }
 
 export interface NinjaCompilationResult {
@@ -58,6 +62,7 @@ export class NinjaCompilationPipeline {
   private logger: Logger;
   private dependencies: Dependency[];
   private compileConfig: any;
+  private inputRecording?: BuildInputRecording;
   private cacheManager: CacheManager;
   private archiveCloudCacheManager: ArchiveCloudCacheManager;
   private ninjaGenerator: NinjaGenerator;
@@ -76,9 +81,10 @@ export class NinjaCompilationPipeline {
 
   private storeOrdinaryObjects = true;
 
-  async compile({ dependencies, compileConfig }: NinjaPipelineOptions): Promise<NinjaCompilationResult> {
+  async compile({ dependencies, compileConfig, inputRecording }: NinjaPipelineOptions): Promise<NinjaCompilationResult> {
     this.dependencies = dependencies;
     this.compileConfig = compileConfig;
+    this.inputRecording = inputRecording;
     this.storeOrdinaryObjects = true;
     let remoteFetches = new Map<string, Promise<ArchiveCacheFetchResult>>();
     let archiveCacheHits = new Map<string, ArchiveCacheHit>();
@@ -92,6 +98,7 @@ export class NinjaCompilationPipeline {
       const startTime = Date.now();
       const warnings: string[] = [];
       const buildPath = process.env['BUILD_PATH'] || '';
+      await this.invalidateChangedSketchInputs();
       const platformProgressEnabled = isPlatformRecipeProgressEnabled(
         compileConfig?.arduino?.platform
       );
@@ -406,14 +413,35 @@ export class NinjaCompilationPipeline {
   ): Promise<boolean> {
     this.reportProgress(progressRange.stage, progressRange.start, progressRange.message);
     this.logger.info(`Starting ninja stage: ${target}`);
+    // Only read the generated graph, never its source/SDK paths. Reading before
+    // execution preserves the plan consumed by this stage, including cache hits.
+    const graph = this.inputRecording ? await this.readRecordedNinjaGraph(ninjaFilePath) : undefined;
     const result = await this.executeNinjaBuild(ninjaFilePath, [target], progressRange);
     if (result.warnings) {
       warnings.push(...result.warnings);
     }
     if (result.success) {
+      if (graph) this.inputRecording!.recordNinja(progressRange.stage, graph);
       this.reportProgress(progressRange.stage, progressRange.end, progressRange.message);
     }
     return result.success;
+  }
+
+  private async readRecordedNinjaGraph(filename: string): Promise<Buffer> {
+    const handle = await fs.open(filename, 'r');
+    try {
+      const stat = await fs.fstat(handle);
+      if (!stat.isFile() || stat.size > 8 * 1024 * 1024) throw new Error('Ninja graph exceeds record budget.');
+      const bytes = Buffer.alloc(stat.size + 1);
+      let size = 0;
+      while (size < bytes.length) {
+        const read = await fs.read(handle, bytes, size, bytes.length - size, null);
+        if (!read.bytesRead) break;
+        size += read.bytesRead;
+      }
+      if (size !== stat.size) throw new Error('Ninja graph changed while reading.');
+      return bytes.subarray(0, size);
+    } finally { await fs.close(handle); }
   }
 
   private reportProgress(
@@ -496,7 +524,8 @@ export class NinjaCompilationPipeline {
     let primaryError: unknown;
     try {
       await this.runRecipeGroup(runner, prebuildPrefix, `${label} prebuild`);
-      return await action();
+      const result = await action();
+      return result;
     } catch (error) {
       primaryError = error;
       throw error;
@@ -541,6 +570,7 @@ export class NinjaCompilationPipeline {
     }
 
     const results = await runner.runRecipes(prefix, '.pattern');
+    this.inputRecording?.recordRecipes(prefix, results.map(result => result.expandedCommand));
     for (const result of results) {
       if (result.stdout.trim()) {
         this.logger.verbose(`${result.recipeKey} stdout: ${result.stdout.trim()}`);
@@ -593,7 +623,16 @@ export class NinjaCompilationPipeline {
     const result = new Map<string, string>();
     const roots = new Set<string>();
     for (const dependency of this.dependencies) {
-      if (dependency.path) {
+      if (dependency.name === USER_SKETCH_DEPENDENCY_NAME) {
+        const sources = this.compileConfig?.sketchInputFingerprint
+          ? await collectSketchFiles(dependency.path)
+          : await collectArduinoSketchSources(
+            path.join(dependency.path, path.basename(process.env['SKETCH_PATH'] || 'sketch')),
+            { includeCppEntry: true });
+        for (const source of sources) {
+          if (SKETCH_SOURCE_EXTENSIONS.has(path.extname(source))) result.set(this.normalizeSourceKey(source), source);
+        }
+      } else if (dependency.path) {
         roots.add(path.resolve(dependency.path));
       }
     }
@@ -677,6 +716,9 @@ export class NinjaCompilationPipeline {
       if (!dependency) {
         this.logger.warn(`Hook generated source is outside known dependency roots: ${source}`);
         continue;
+      }
+      if (dependency.name === USER_SKETCH_DEPENDENCY_NAME) {
+        throw new Error('Sketch user sources changed in a build hook; retry preprocessing with stable inputs.');
       }
       dependency.includes = dependency.includes || [];
       if (!dependency.includes.some(existing => this.normalizeSourceKey(existing) === key)) {
@@ -1160,8 +1202,7 @@ export class NinjaCompilationPipeline {
     const executableName = this.getNinjaExecutableName();
     const candidatePaths = [
       path.join(__dirname, 'ninja', executableName),
-      path.resolve(__dirname, '..', 'ninja', executableName),
-      path.join(process.cwd(), 'ninja', executableName)
+      path.resolve(__dirname, '..', 'ninja', executableName)
     ];
 
     for (const candidatePath of candidatePaths) {
@@ -1363,6 +1404,24 @@ export class NinjaCompilationPipeline {
     }
 
     return Array.from(files);
+  }
+
+  /** Sketch content hashes supplement Ninja's timestamp-based depfiles. */
+  private async invalidateChangedSketchInputs(): Promise<void> {
+    const fingerprint = this.compileConfig?.sketchInputFingerprint;
+    if (typeof fingerprint !== 'string' || !/^[a-f0-9]{64}:[a-f0-9]{64}$/.test(fingerprint)) return;
+    const buildPath = this.getValidatedBuildPath();
+    const marker = path.join(buildPath, '.aily-sketch-inputs-v1');
+    if (await fs.pathExists(marker) && (await fs.readFile(marker, 'utf8')).trim() === fingerprint) return;
+    const sourceOutputs = path.join(buildPath, 'sketch');
+    if (await fs.pathExists(sourceOutputs)) {
+      for (const filename of await glob(['**/*.o', '**/*.o.d'], { cwd: sourceOutputs, absolute: true, nodir: true, follow: false })) {
+        await fs.remove(filename);
+      }
+    }
+    // The graph is regenerated on every compile; removed units cannot remain
+    // link inputs even when their previous object still existed on disk.
+    await fs.outputFile(marker, fingerprint, 'utf8');
   }
 
   private async invalidateLocalOutputsForChangedContext(): Promise<boolean> {

@@ -1,4 +1,5 @@
 import { readArduinoSketch } from './ArduinoSketchSources';
+import { captureSketchSourceIdentity, sameSketchSourceIdentity, SketchInputBoundaryError, type SketchSourceIdentity } from './SketchSources';
 import fs from 'fs-extra';
 import path from 'path';
 import { Logger } from './utils/Logger';
@@ -6,11 +7,17 @@ import { NinjaCompilationPipeline } from './NinjaCompilationPipeline';
 import { CompileConfigManager } from './CompileConfigManager';
 import { ArduinoConfigParser } from './ArduinoConfigParser';
 import { DependencyAnalyzer } from './DependencyAnalyzer';
-import { sanitizeObjectPaths } from './utils/ShortPath';
+import { sanitizeNonAsciiPaths, sanitizeObjectPaths } from './utils/ShortPath';
+import { emitSimulationArtifactManifest, SimulationArtifactManifest } from './ArtifactManifest';
+import { applySimulationDebugProfile } from './SimulationDebugProfile';
+import { applySimulationTransportCompileConfig, applySimulationTransportPlatform, prepareSimulationTransportSources, verifyPreparedSimulationProviderInputs,
+  validateSimulationTransportProfile, type SimulationTransportProfile } from './SimulationTransportSources';
+import { BuildInputRecording } from './BuildInputRecord';
 import { collectPackageIdentitiesFromPaths, extractPackageIdentityFromPath } from './utils/PackageIdentity';
 import { RecipeRunner, RecipeRunnerError } from './RecipeRunner';
 import type { ArduinoUploadCommand } from './ArduinoUploadCommand';
 import { readEsp32AppCapacity, type Esp32AppCapacity } from './Esp32AppCapacity';
+import { withBuildWorkspace, cleanBuildWorkspace, assertBuildOutputPath, withBuildOutputPath } from './BuildWorkspace';
 
 export interface ExecutableSectionSize {
   name: string;
@@ -27,6 +34,8 @@ export interface FirmwareSizeInfo {
 export interface CompileResult {
   success: boolean;
   outFilePath?: string,
+  artifactManifestPath?: string;
+  artifactManifest?: SimulationArtifactManifest;
   preprocessTime: number;
   buildTime: number;
   totalTime: number;
@@ -40,10 +49,12 @@ export interface PreprocessResult {
   preprocessTime: number;
   arduinoConfig?: any;
   upload?: ArduinoUploadCommand;
+  toolVersions?: Record<string, string>;
   compileConfig?: any;
   dependencies?: any[];
   error?: string;
   cacheIdentity?: ArchiveCacheIdentity;
+  sketchSourceIdentity?: SketchSourceIdentity;
   // 保存编译所需的环境变量
   envVars?: Record<string, string>;
 }
@@ -62,6 +73,78 @@ export interface CompileOptions {
   toolVersions?: Record<string, string>;
   buildMacros?: string[];
   preprocessResult?: PreprocessResult;
+  artifactManifestPath?: string;
+  graphSemanticRevision?: string;
+  sourceDocumentSchemaVersion?: 1 | 2;
+  gpioDirections?: Record<string, 'input' | 'output'>;
+  gpioPulls?: Record<string, 'up' | 'down'>;
+  simulationDebug?: boolean;
+  /** Explicit normal project/profile selection; no environment-based opt-in. */
+  simulationTransportProfile?: SimulationTransportProfile;
+  recordBuildInputs?: boolean;
+}
+
+export function resolveCompileToolVersions(
+  explicitToolVersions: Record<string, string> = {},
+  preprocessResult?: PreprocessResult,
+): Record<string, string> {
+  return {
+    ...(preprocessResult?.compileConfig?.cacheIdentity?.requestedToolVersions || {}),
+    ...(preprocessResult?.cacheIdentity?.requestedToolVersions || {}),
+    ...(preprocessResult?.toolVersions || {}),
+    ...explicitToolVersions,
+  };
+}
+
+const STM32_F103_C8_CB_VARIANT = 'STM32F1xx/F103C8T_F103CB(T-U)';
+const STM32_F103_SELECTIONS = [
+  { mcu: 'STM32F103C8', compilerFamily: 'STM32F103xB', board: /^(?:[A-Z0-9]+_)*F103C8(?:T[6-7X])?$/u,
+    flash: '65536', ram: '20480', variant: STM32_F103_C8_CB_VARIANT },
+  { mcu: 'STM32F103CB', compilerFamily: 'STM32F103xB', board: /^(?:[A-Z0-9]+_)*F103CBT[6-7X]$/u,
+    flash: '131072', ram: '20480', variant: STM32_F103_C8_CB_VARIANT },
+  { mcu: 'STM32F103RB', compilerFamily: 'STM32F103xB', board: /^(?:[A-Z0-9]+_)*F103RBT[6-7X]$/u,
+    flash: '131072', ram: '20480', variant: 'STM32F1xx/F103R(8-B)T' },
+  { mcu: 'STM32F103RC', compilerFamily: 'STM32F103xE', board: /^(?:[A-Z0-9]+_)*F103RCT[6-7X]$/u,
+    flash: '262144', ram: '49152', variant: 'STM32F1xx/F103R(C-D-E)T' },
+  { mcu: 'STM32F103RE', compilerFamily: 'STM32F103xE', board: /^(?:[A-Z0-9]+_)*F103RET[6-7X]$/u,
+    flash: '524288', ram: '65536', variant: 'STM32F1xx/F103R(C-D-E)T' },
+  { mcu: 'STM32F103VC', compilerFamily: 'STM32F103xE', board: /^(?:[A-Z0-9]+_)*F103VCT[6-7X]$/u,
+    flash: '262144', ram: '49152', variant: 'STM32F1xx/F103V(C-D-E)(H-T)' },
+  { mcu: 'STM32F103ZE', compilerFamily: 'STM32F103xE', board: /^(?:[A-Z0-9]+_)*F103ZET[6-7X]$/u,
+    flash: '524288', ram: '65536', variant: 'STM32F1xx/F103Z(C-D-E)(H-T)' },
+] as const;
+
+export function resolveArtifactTargetMarkers(
+  board: string,
+  boardProperties: Record<string, string> = {},
+): Readonly<{ boardId?: string; mcu?: string }> {
+  const architecture = board.split(':')[1]?.trim().toLowerCase();
+  if (architecture === 'stm32') {
+    const boardId = boardProperties['build.board']?.trim();
+    let mcu = boardProperties['build.product_line']?.trim();
+    if (!boardId || !mcu) {
+      throw new Error(
+        'STM32 simulation Artifact requires resolved build.board and build.product_line markers.',
+      );
+    }
+    // STM32's xB/xE compiler families cover multiple packages. Preserve each
+    // original family in resolved build facts, but publish an exact chip/package
+    // identity only when the SDK chip token, variant and capacities agree.
+    // This consumes compile configuration, never the user-facing board name.
+    const chip = STM32_F103_SELECTIONS.find(value => value.compilerFamily === mcu && value.board.test(boardId));
+    if (chip) {
+      if (boardProperties['build.mcu'] !== 'cortex-m3'
+        || boardProperties['build.variant'] !== chip.variant
+        || boardProperties['upload.maximum_size'] !== chip.flash
+        || boardProperties['upload.maximum_data_size'] !== chip.ram) {
+        throw new Error(`${chip.mcu} chip selection conflicts with resolved variant or memory capacities.`);
+      }
+      mcu = chip.mcu;
+    }
+    return { boardId, mcu };
+  }
+  const mcu = boardProperties['build.mcu']?.trim();
+  return mcu ? { mcu } : {};
 }
 
 export class ArduinoCompiler {
@@ -85,10 +168,17 @@ export class ArduinoCompiler {
    * 注意：不包含 prepareBuildDirectory，该步骤在 compile 时执行
    */
   async preprocess(options: CompileOptions): Promise<PreprocessResult> {
+    return withBuildWorkspace(options.buildPath, 'preprocess', () =>
+      withBuildOutputPath(options.buildPath, () => this.preprocessInternal(options)));
+  }
+
+  private async preprocessInternal(options: CompileOptions): Promise<PreprocessResult> {
     const startTime = Date.now();
 
     try {
       this.logger.info(`Starting preprocessing...`);
+      process.env['SKETCH_PATH'] = path.resolve(options.sketchPath);
+      process.env['SKETCH_DIR_PATH'] = path.dirname(path.resolve(options.sketchPath));
 
       // 1. 验证sketch文件
       await this.validateSketch(options.sketchPath);
@@ -111,8 +201,10 @@ export class ArduinoCompiler {
       // files consumed by compile configuration and dependency analysis.
       await this.runGlobalPrebuild(arduinoConfig, options.buildPath);
 
+      const sketchSourceIdentity = await this.captureBuildSource(options);
+
       this.logger.info('Generating compile configuration...');
-      const compileConfig = this.compileConfigManager.parseCompileConfig(arduinoConfig, options.toolVersions);
+      const compileConfig = await this.compileConfigManager.parseCompileConfig(arduinoConfig, options.toolVersions);
       this.logger.info('Analyzing dependencies...');
       const dependencies = await this.analyzer.preprocess(arduinoConfig, compileConfig.args);
       this.logger.info('Dependency analysis completed.');
@@ -155,6 +247,9 @@ export class ArduinoCompiler {
 
       this.logger.verbose(`Saved ${Object.keys(envVars).length} environment variables for later compilation`);
 
+      if (sketchSourceIdentity && !sameSketchSourceIdentity(sketchSourceIdentity, await this.captureBuildSource(options))) {
+        throw new Error('Sketch inputs changed during preprocessing; retry with a stable sketch.');
+      }
       const cacheIdentity = this.createArchiveCacheIdentity(options, arduinoConfig, compileConfig);
       (compileConfig as any).cacheIdentity = cacheIdentity;
 
@@ -166,6 +261,8 @@ export class ArduinoCompiler {
         compileConfig,
         dependencies,
         cacheIdentity,
+        sketchSourceIdentity,
+        toolVersions: { ...(options.toolVersions || {}) },
         envVars
       };
     } catch (error) {
@@ -185,7 +282,36 @@ export class ArduinoCompiler {
    * @param options 编译选项，可以包含预处理结果以跳过预处理步骤
    */
   async compile(options: CompileOptions): Promise<CompileResult> {
+    return withBuildWorkspace(options.buildPath, 'compile', () => withBuildOutputPath(options.buildPath, () => {
+      assertBuildOutputPath(options.buildPath, options.preprocessResult?.envVars?.BUILD_PATH);
+      return this.compileOwned(options);
+    }));
+  }
+
+  private async compileOwned(options: CompileOptions): Promise<CompileResult> {
     const startTime = Date.now();
+    if (options.recordBuildInputs && !options.artifactManifestPath) {
+      throw new Error('Build input recording requires an artifact manifest.');
+    }
+    if (options.artifactManifestPath) {
+      const relative = path.relative(path.resolve(options.buildPath), path.resolve(options.artifactManifestPath));
+      if (!relative || relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
+        throw new Error('Artifact manifest must be a file inside the build directory.');
+      }
+      const real = async (value: string) => fs.realpath(value).catch(error => {
+        if (error.code === 'ENOENT') return undefined;
+        throw error;
+      });
+      const [buildRoot, parent] = await Promise.all([real(options.buildPath), real(path.dirname(options.artifactManifestPath))]);
+      if (buildRoot && parent) {
+        const parentRelative = path.relative(buildRoot, parent);
+        if (parentRelative === '..' || parentRelative.startsWith(`..${path.sep}`) || path.isAbsolute(parentRelative)) {
+          throw new Error('Artifact manifest parent escapes the build directory.');
+        }
+      }
+      // Failed/rejected builds must never leave the previous successful manifest current.
+      await fs.unlink(options.artifactManifestPath).catch(error => { if (error.code !== 'ENOENT') throw error; });
+    }
 
     try {
       return await this.compileInternal(options, startTime);
@@ -204,8 +330,17 @@ export class ArduinoCompiler {
   }
 
   private async compileInternal(options: CompileOptions, startTime: number): Promise<CompileResult> {
+    const simulationTransportProfile = validateSimulationTransportProfile(options.simulationTransportProfile);
+    if (simulationTransportProfile && (!options.simulationDebug || !options.recordBuildInputs || !options.artifactManifestPath)) {
+      throw new Error('Explicit simulation transport profile requires simulation debug, recorded inputs and an Artifact manifest.');
+    }
+    const toolVersions = resolveCompileToolVersions(options.toolVersions, options.preprocessResult);
 
     this.logger.info(`Starting compilation process...`);
+    // Preparation replaces SKETCH_PATH with a generated .cpp; every request
+    // must select its original entry again, including in-process retries.
+    process.env['SKETCH_PATH'] = path.resolve(options.sketchPath);
+    process.env['SKETCH_DIR_PATH'] = path.dirname(path.resolve(options.sketchPath));
 
     let preprocessTime: number;
     let arduinoConfig: any;
@@ -213,9 +348,11 @@ export class ArduinoCompiler {
     let dependencies: any[];
     let upload: ArduinoUploadCommand | undefined;
     let reusedPreprocessResult = false;
+    const sketchSourceIdentity = await this.captureBuildSource(options);
 
     // 检查是否提供了预处理结果
-    if (options.preprocessResult && options.preprocessResult.success) {
+    if (options.preprocessResult && options.preprocessResult.success
+      && (!sketchSourceIdentity || sameSketchSourceIdentity(options.preprocessResult.sketchSourceIdentity, sketchSourceIdentity))) {
       this.logger.info('Using provided preprocess result, skipping preprocessing...');
       preprocessTime = options.preprocessResult.preprocessTime;
       arduinoConfig = options.preprocessResult.arduinoConfig;
@@ -227,6 +364,7 @@ export class ArduinoCompiler {
         compileConfig.cacheIdentity = options.preprocessResult.cacheIdentity;
       }
     } else {
+      if (options.preprocessResult?.success) this.logger.info('Sketch inputs changed or lack an identity; refreshing preprocessing...');
       // 执行预处理
       const preprocessResult = await this.preprocess(options);
 
@@ -252,13 +390,17 @@ export class ArduinoCompiler {
 
     const buildStartTime = Date.now();
 
+    if (options.simulationDebug) {
+      compileConfig = applySimulationDebugProfile(compileConfig, path.dirname(path.resolve(options.sketchPath)));
+      this.logger.info('Applied simulation source-debug compile profile.');
+    }
+
     // 在 Windows 上，对配置和依赖中嵌入的所有路径做 sanitize
     arduinoConfig = sanitizeObjectPaths(arduinoConfig);
     compileConfig = sanitizeObjectPaths(compileConfig);
     dependencies = sanitizeObjectPaths(dependencies);
     // Preprocess results store the platform once, under arduinoConfig. Attach
     // the runtime view only when the Ninja pipeline is about to consume it.
-    compileConfig.arduino = arduinoConfig;
 
     // A preprocess result describes generated inputs but does not embed them.
     // Replay global hooks so a cleaned/interrupted build directory is restored
@@ -268,14 +410,42 @@ export class ArduinoCompiler {
     }
 
     // 准备构建目录（将 sketch.ino 转换为 sketch.cpp）
-    // Recompute the derived source every time without touching unchanged bytes.
-    await this.prepareBuildDirectory(options.buildPath);
+    // Recompute the derived source without touching unchanged bytes.
+    await this.prepareBuildDirectory(options.buildPath, options.simulationDebug);
+
+    // Provider discovery owns only this compile's dependency arrays and effective
+    // platform; the saved preprocess input remains valid for hardware builds.
+    dependencies = dependencies.map(dependency => ({ ...dependency,
+      ...(dependency.includes ? { includes: [...dependency.includes] } : {}),
+      ...(dependency.others ? { others: [...dependency.others] } : {}),
+    }));
+    const simulationRuntime = await prepareSimulationTransportSources(options.buildPath, !!options.simulationDebug,
+      arduinoConfig.board?.['build.mcu'], dependencies,
+      { profile: simulationTransportProfile, platformVersion: arduinoConfig.platform?.version, toolVersions,
+        sdkPath: arduinoConfig.platform?.['runtime.platform.path'], compilerSdkPath: arduinoConfig.platform?.['compiler.sdk.path'],
+        memoryType: arduinoConfig.platform?.['build.memory_type'] });
+    arduinoConfig = applySimulationTransportPlatform(arduinoConfig, simulationRuntime.providers);
+    compileConfig = { ...applySimulationTransportCompileConfig(compileConfig, simulationRuntime.providers), arduino: arduinoConfig,
+      ...(simulationTransportProfile ? { simulationTransportProfile } : {}),
+      ...(sketchSourceIdentity ? {
+        sketchInputsDigest: sketchSourceIdentity.sketchInputs.digest,
+        sketchInputFingerprint: `${sketchSourceIdentity.entrySha256}:${sketchSourceIdentity.sketchInputs.digest}`,
+      } : {}),
+      ...(simulationRuntime.providerSourceInputs ? { simulationProviderSourceInputs: simulationRuntime.providerSourceInputs } : {}) };
+
+    // The resolved preprocess result and pipeline own these facts. Recording
+    // observes them without opening source, SDK, tool or linker search trees.
+    const inputRecording = options.recordBuildInputs ? new BuildInputRecording({
+      board: options.board, buildProperties: options.buildProperties || {},
+      macros: options.buildMacros || [], toolVersions, simulationDebug: !!options.simulationDebug,
+      arduinoConfig, compileConfig, dependencies,
+    }, arduinoConfig.targetSelection) : undefined;
 
     // 8. 编译pipeline
     this.logger.verbose(`Starting compilation pipeline...`);
     let compileResult;
 
-    compileResult = await this.ninjaPipeline.compile({ dependencies, compileConfig });
+    compileResult = await this.ninjaPipeline.compile({ dependencies, compileConfig, inputRecording });
 
     if (!compileResult.success) {
       return {
@@ -288,6 +458,11 @@ export class ArduinoCompiler {
       };
     }
 
+    if (sketchSourceIdentity && !sameSketchSourceIdentity(sketchSourceIdentity, await this.captureBuildSource(options))) {
+      throw new Error('Sketch inputs changed during compilation; retry with a stable sketch.');
+    }
+    await verifyPreparedSimulationProviderInputs(simulationRuntime.providerSourceInputs);
+
     // The pipeline now owns the complete hook/objcopy lifecycle and returns an
     // output that actually exists instead of guessing from platform families.
     const finalOutputPath = compileResult.outFilePath;
@@ -296,37 +471,81 @@ export class ArduinoCompiler {
     const appCapacity = await readEsp32AppCapacity(arduinoConfig, options.buildPath, finalOutputPath, upload?.command);
     for (const warning of appCapacity?.warnings || []) this.logger.warn(warning);
     const firmwareSize = await this.calculateFirmwareSize(arduinoConfig, appCapacity);
-    const finishedAt = Date.now();
-    const totalTime = finishedAt - startTime;
-    const buildTime = finishedAt - buildStartTime;
     const warnings = [...(compileResult.warnings || []), ...(firmwareSize.warnings || [])];
     if (firmwareSize.errors?.length) {
+      const finishedAt = Date.now();
       return {
-        success: false, preprocessTime, buildTime, totalTime, firmwareSize,
+        success: false, preprocessTime, buildTime: finishedAt - buildStartTime,
+        totalTime: finishedAt - startTime, firmwareSize,
         error: firmwareSize.errors.join('\n'),
         warnings: warnings.length ? warnings : undefined
       };
     }
-    // Capacity is part of compilation, not a diagnostic after "complete".
-    this.logger.progress({ stage: 'complete', percent: 100, status: 'complete', message: 'Build complete' });
 
+    let artifactManifest: SimulationArtifactManifest | undefined;
+    if (options.artifactManifestPath) {
+      this.logger.info('Generating simulation artifact manifest...');
+      const buildInputs = inputRecording?.finish();
+      const artifactTarget = resolveArtifactTargetMarkers(
+        options.board,
+        arduinoConfig.board,
+      );
+      artifactManifest = await emitSimulationArtifactManifest({
+        buildPath: options.buildPath,
+        sketchPath: options.sketchPath,
+        board: options.board,
+        ...artifactTarget,
+        toolVersions,
+        platformProperties: arduinoConfig.platform,
+        sdkPath: arduinoConfig.platform?.['runtime.platform.path'],
+        graphSemanticRevision: options.graphSemanticRevision,
+        sourceDocumentSchemaVersion: options.sourceDocumentSchemaVersion,
+        gpioDirections: options.gpioDirections,
+        gpioPulls: options.gpioPulls,
+        primaryOutputPath: finalOutputPath,
+        manifestPath: options.artifactManifestPath,
+        buildInputs,
+        sketchSourceIdentity: options.simulationDebug ? sketchSourceIdentity : undefined,
+        simulationProviders: simulationRuntime.providers,
+        simulationTransportProfile,
+        simulationNetwork: simulationRuntime.network,
+      });
+      this.logger.info(`Simulation artifact manifest: ${options.artifactManifestPath}`);
+    }
+
+    const finishedAt = Date.now();
+    this.logger.progress({ stage: 'complete', percent: 100, status: 'complete', message: 'Build complete' });
     return {
       success: true,
       preprocessTime,
-      buildTime,
-      totalTime,
+      buildTime: finishedAt - buildStartTime,
+      totalTime: finishedAt - startTime,
       outFilePath: finalOutputPath,
+      artifactManifestPath: options.artifactManifestPath,
+      artifactManifest,
       firmwareSize,
       warnings: warnings.length ? warnings : undefined
     }
   }
 
+  private async captureBuildSource(options: CompileOptions): Promise<SketchSourceIdentity | undefined> {
+    try {
+      return await captureSketchSourceIdentity(options.sketchPath);
+    } catch (error) {
+      // Keep ordinary projects that intentionally use their sketch root as
+      // the build directory or exceed the portable Artifact budget.
+      // Artifact producers always require complete evidence.
+      if (error instanceof SketchInputBoundaryError && !options.artifactManifestPath && !options.simulationDebug) {
+        return undefined;
+      }
+      throw error;
+    }
+  }
+
   async clean(buildPath: string): Promise<void> {
     try {
-      if (await fs.pathExists(buildPath)) {
-        await fs.remove(buildPath);
-        this.logger.debug(`Cleaned build directory: ${buildPath}`);
-      }
+      await cleanBuildWorkspace(buildPath);
+      this.logger.debug(`Cleaned build directory: ${buildPath}`);
     } catch (error) {
       throw new Error(`Failed to clean build directory: ${error instanceof Error ? error.message : error}`);
     }
@@ -400,7 +619,7 @@ export class ArduinoCompiler {
   /*
   准备构建目录
   */
-  private async prepareBuildDirectory(buildPath: string): Promise<void> {
+  private async prepareBuildDirectory(buildPath: string, simulationDebug = false): Promise<void> {
     try {
       // 创建构建目录
       await fs.ensureDir(buildPath);
@@ -419,7 +638,9 @@ export class ArduinoCompiler {
 
       // 读取原始源文件内容
       const cppBytes = isCppSource ? await fs.readFile(sourcePath) : undefined;
-      let content = cppBytes ? cppBytes.toString('utf8') : await readArduinoSketch(sourcePath);
+      const debugRoot = simulationDebug ? '/source' : undefined;
+      const location = debugRoot ? path.posix.join(debugRoot, path.basename(sourcePath)) : sourcePath.replace(/\\/g, '/');
+      let content = cppBytes ? cppBytes.toString('utf8') : await readArduinoSketch(sourcePath, debugRoot);
 
       if (isInoSource) {
         // 检查是否已包含 Arduino.h
@@ -452,21 +673,33 @@ export class ArduinoCompiler {
             }
           }
           if (lastIncludeEnd > 0) {
-            content = content.slice(0, lastIncludeEnd) + '\n' + declarationsBlock + content.slice(lastIncludeEnd);
+            const prefix = content.slice(0, lastIncludeEnd);
+            const reset = simulationDebug ? this.restoreDebugLine(prefix, location) : '';
+            content = prefix + '\n' + declarationsBlock + reset + content.slice(lastIncludeEnd);
           } else {
-            content = declarationsBlock + content;
+            content = declarationsBlock + (simulationDebug ? this.restoreDebugLine('', location) : '') + content;
           }
         } else {
-          content = declarationsBlock + content;
+          content = declarationsBlock + (simulationDebug ? this.restoreDebugLine('', location) : '') + content;
         }
       }
 
       if (cppBytes && forwardDeclarations.length === 0) {
         if (path.resolve(sourcePath) !== path.resolve(targetPath)) {
-          await this.stageBuildSourceIfChanged(targetPath, cppBytes, sourcePath);
+          if (simulationDebug) {
+            // Ninja compiles this staged copy relative to the build directory.
+            // Give the exact Artifact entry its original line numbers in DWARF.
+            const bom = cppBytes.subarray(0, 3).equals(Buffer.from([0xef, 0xbb, 0xbf])) ? 3 : 0;
+            const logicalPath = JSON.stringify(location);
+            await this.stageBuildSourceIfChanged(targetPath, Buffer.concat([
+              cppBytes.subarray(0, bom), Buffer.from(`#line 1 ${logicalPath}\n`), cppBytes.subarray(bom),
+            ]));
+          } else {
+            await this.stageBuildSourceIfChanged(targetPath, cppBytes, sourcePath);
+          }
         }
       } else {
-        const lineDirective = `# 1 "${sourcePath.replace(/\\/g, '\\\\')}"\n`;
+        const lineDirective = `#line 1 ${JSON.stringify(location)}\n`;
         await this.stageBuildSourceIfChanged(targetPath, Buffer.from(lineDirective + content));
       }
 
@@ -475,6 +708,15 @@ export class ArduinoCompiler {
     } catch (error) {
       throw new Error(`Failed to prepare build directory: ${error instanceof Error ? error.message : error}`);
     }
+  }
+
+  private restoreDebugLine(prefix: string, source: string): string {
+    const lines = prefix.split('\n');
+    for (let index = lines.length - 2; index >= 0; index--) {
+      const marker = /^#line (\d+) (".+")$/.exec(lines[index]);
+      if (marker) return `#line ${Number(marker[1]) + lines.length - index - 2} ${marker[2]}\n`;
+    }
+    return `#line ${lines.length} ${JSON.stringify(source)}\n`;
   }
 
   private async stageBuildSourceIfChanged(filename: string, bytes: Buffer, copyFrom?: string): Promise<void> {

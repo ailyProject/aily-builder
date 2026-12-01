@@ -1,6 +1,6 @@
 {
   "name": "@aily-project/aily-builder",
-  "version": "1.2.20",
+  "version": "1.2.21",
   "description": "Fast Arduino compilation CLI tool with optimized preprocessing and parallel compilation",
   "main": "dist/main.js",
   "bin": {
@@ -8,14 +8,17 @@
   },
   "files": [
     "dist/main.js",
+    "dist/package.json",
     "dist/src",
+    "dist/resources",
+    "dist/ninja",
     "README.md",
     "README-ZH.md",
     "LICENSE"
   ],
   "scripts": {
-    "build": "rimraf dist && tsc",
-    "test": "npm run build && node --import tsx --test test/*.test.js test/*.test.ts",
+    "build": "rimraf dist && tsc && node copy-ninja.js",
+    "test": "npm run build && node --import tsx --test test/*.test.js test/*.test.ts && node --test test/package-assets.test.mjs && node test/capabilities.test.mjs",
     "bundle": "npm run build && node bundle.js --minify",
     "start": "ts-node main.ts",
     "clean": "rimraf dist",

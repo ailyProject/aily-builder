@@ -23,6 +23,7 @@ import {
   GENERATED_SKETCH_DEPENDENCY_NAME,
   getGeneratedSketchSourceRoot
 } from './GeneratedSketchSources';
+import { collectSketchFiles, isPhysicalSketchPath, USER_SKETCH_DEPENDENCY_NAME } from './SketchSources';
 import { getPathListDelimiter, toHostPathKey } from './utils/HostPlatform';
 import { LIBRARY_INCLUDE_FILE_GLOB } from './utils/LibraryFilePatterns';
 import { compilerIncludeDirectories, readCompilerHeaderSearch } from './CompilerHeaderSearch';
@@ -332,10 +333,10 @@ export class DependencyAnalyzer {
     // example STM32's sketch/requiredLibraries.cpp. Persist them as a sketch
     // dependency so the compile phase consumes the exact files analyzed here.
     const generatedSketchSources = await collectGeneratedSketchSources();
-    const sketchSources = sketchPath ? await collectArduinoSketchSources(sketchPath) : [];
+    const sketchSources = sketchPath ? await collectArduinoSketchSources(sketchPath, { includeCppEntry: true }) : [];
     if (sketchSources.length) {
-      this.dependencyList.set('__arduino_sketch__', {
-        name: '__arduino_sketch__', path: path.dirname(sketchPath!), type: 'sketch',
+      this.dependencyList.set(USER_SKETCH_DEPENDENCY_NAME, {
+        name: USER_SKETCH_DEPENDENCY_NAME, path: path.dirname(sketchPath!), type: 'sketch',
         includes: sketchSources, others: []
       });
     }
@@ -359,7 +360,8 @@ export class DependencyAnalyzer {
     const initialDependencies = [...this.dependencyList.values()];
     this.compilerDependencyDirectories.push(...initialDependencies.map(dependency => dependency.path));
     const sketchTabs = await collectArduinoSketchTabs(sketchPath!);
-    if (sketchSources.length > 0 || sketchTabs.length > 1) {
+    if (path.extname(sketchPath!).toLowerCase() === '.ino' &&
+      (sketchSources.length > 0 || sketchTabs.length > 1)) {
       const libraries = await resolveArduinoSketchLibraries(arduinoConfig.platform, sketchPath!, this.librarySelection,
         root => this.scanDirectoryRecursive(root, ['.cpp', '.cc', '.cxx', '.c', '.S', '.s']), generatedSketchSources,
         initialDependencies);
@@ -389,6 +391,47 @@ export class DependencyAnalyzer {
 
     this.librarySelection?.assertLayoutCurrent();
     return uniqueDependencyNames(this.dependencyList.values());
+  }
+
+  /** Local headers execute in their translation unit, before library resolution. */
+  private async analyzeSketchTranslationUnit(sourceFile: string, macros: Map<string, MacroDefinition>): Promise<string[]> {
+    const root = path.dirname(path.resolve(process.env['SKETCH_PATH'] || sourceFile));
+    const generatedRoot = getGeneratedSketchSourceRoot();
+    const sourceRoot = generatedRoot && path.resolve(sourceFile).startsWith(`${generatedRoot}${path.sep}`) ? generatedRoot : root;
+    const allowed = new Set((await collectSketchFiles(sourceRoot)).map(filename => path.resolve(filename)));
+    allowed.add(path.resolve(sourceFile));
+    const includes: string[] = [], active = new Set<string>(), once = new Set<string>();
+    const localInclude = (include: string, file: string): string | undefined => {
+      const candidates = [path.resolve(path.dirname(file), include), path.resolve(sourceRoot, include)];
+      for (const candidate of candidates) {
+        if (!fs.existsSync(candidate) || !fs.statSync(candidate).isFile()) continue;
+        const relative = path.relative(sourceRoot, candidate);
+        if (relative.startsWith(`..${path.sep}`) || relative === '..' || path.isAbsolute(relative)) {
+          if (this.isPlatformHeaderPath(candidate)) return undefined;
+          throw new Error('Local sketch include escapes its source root; use a declared library instead.');
+        }
+        if (!allowed.has(candidate)) throw new Error(`Local sketch include is outside the supported source/header input boundary: ${relative}`);
+        if (!isPhysicalSketchPath(candidate, fs.realpathSync(candidate))) throw new Error(`Linked sketch include is not supported: ${relative}`);
+        return candidate;
+      }
+      return undefined;
+    };
+    const analyze = (filename: string): void => {
+      if (active.has(filename) || once.has(filename)) return;
+      active.add(filename);
+      try {
+        analyzeDirectiveTapeWithDefines(scanPreprocessorDirectives(fs.readFileSync(filename)), macros, {
+          onPragmaOnce: () => once.add(filename),
+          hasInclude: include => !!localInclude(include, filename) || this.canResolveKnownInclude(include, filename),
+          onInclude: include => {
+            const local = localInclude(include, filename);
+            if (local) analyze(local); else includes.push(include);
+          }
+        }, filename);
+      } finally { active.delete(filename); }
+    };
+    analyze(path.resolve(sourceFile));
+    return includes;
   }
 
   /**
@@ -667,9 +710,17 @@ export class DependencyAnalyzer {
 
   private async analyzeSketchUnit(file: string, macros: Map<string, MacroDefinition>): Promise<string[]> {
     const search = this.searchForSource(file);
-    if (!search) return analyzeFile(file, macros, {
-      hasInclude: includePath => this.canResolveKnownInclude(includePath, file)
-    });
+    if (!search) {
+      const entry = process.env['SKETCH_PATH'];
+      const sourceRoot = entry && path.dirname(path.resolve(entry));
+      const relative = sourceRoot && path.relative(sourceRoot, file);
+      if (relative && relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative)) {
+        return this.analyzeSketchTranslationUnit(file, macros);
+      }
+      return analyzeFile(file, macros, {
+        hasInclude: includePath => this.canResolveKnownInclude(includePath, file)
+      });
+    }
 
     const includes = new Set<string>();
     const active = new Set<string>();

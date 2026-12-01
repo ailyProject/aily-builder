@@ -1,6 +1,7 @@
 import os from 'node:os';
 import path from 'node:path';
-import { stat } from 'node:fs/promises';
+import { access, lstat, realpath, stat } from 'node:fs/promises';
+import { constants } from 'node:fs';
 import { glob } from 'glob';
 import type { ArduinoProperties } from './ArduinoPropertyFile';
 import { expandArduinoProperty } from './ArduinoPropertyResolver';
@@ -30,8 +31,18 @@ export interface ResolveArduinoToolPathsOptions extends ArduinoToolLocation {
     boardProperties?: Readonly<ArduinoProperties>;
     /** Explicit tool versions keyed by versionless tool name. */
     toolVersions?: Readonly<ArduinoProperties>;
-    /** Receives discovery errors while preserving already resolved paths. */
+    /** Receives discovery errors; already-resolved paths are preserved unless a selected tool is unreadable. */
     onWarning?: (message: string) => void;
+}
+
+/** A selected tool cannot safely be used; discovery must not report partial success. */
+export class ArduinoSelectedToolPathError extends Error {
+    readonly code = 'ARDUINO_SELECTED_TOOL_PATH_UNREADABLE';
+
+    constructor(readonly selectedPath: string, readonly cause: unknown) {
+        super(`The selected Arduino tool is unavailable: ${selectedPath}`);
+        this.name = 'ArduinoSelectedToolPathError';
+    }
 }
 
 /**
@@ -101,6 +112,8 @@ export function resolveArduinoToolsBasePath(location: ArduinoToolLocation): stri
  * Finds an installed Arduino tool without reading process-global state.
  * Pinned requests search supported versioned layouts. Unpinned requests
  * retain the legacy name-based discovery order.
+ * The selected path must be a readable directory and is resolved to its
+ * physical location before use.
  */
 export async function findArduinoToolPath(
     options: FindArduinoToolPathOptions
@@ -120,12 +133,32 @@ export async function findArduinoToolPath(
 
     for (const pattern of [...exactPatterns, ...fuzzyPatterns]) {
         const candidates = await glob(toGlobPath(pattern), { absolute: true });
-        if (candidates.length > 0) {
-            return candidates[0];
-        }
+        const match = candidates[0];
+        if (match) return resolveSelectedToolDirectory(match);
     }
 
     return null;
+}
+
+async function resolveSelectedToolDirectory(selectedPath: string): Promise<string> {
+    try {
+        const directory = await realpath(selectedPath);
+        await access(directory, constants.R_OK);
+        if (!(await stat(directory)).isDirectory()) {
+            throw new TypeError('The selected Arduino tool is not a directory.');
+        }
+        // The host's validated short junction is part of the legacy MinGW
+        // toolchain launch path. GCC 7 still has a 260-byte header lookup limit.
+        if (process.platform === 'win32'
+            && path.basename(selectedPath) === 'arm-none-eabi-gcc@7.2.1'
+            && selectedPath.split(/[\\/]/).includes('aily-toolchains')
+            && selectedPath.length < directory.length) {
+            return toGlobPath(selectedPath);
+        }
+        return toGlobPath(directory);
+    } catch (error) {
+        throw new ArduinoSelectedToolPathError(selectedPath, error);
+    }
 }
 
 async function findPinnedArduinoToolPath(
@@ -142,10 +175,17 @@ async function findPinnedArduinoToolPath(
         path.join(toolsBasePath, name) + path.sep,
         path.join(toolsBasePath, `${name}_`)
     ]);
+    const installed = async (directory: string) => {
+        const selected = await lstat(directory).catch((error: NodeJS.ErrnoException) => {
+            if (error.code === 'ENOENT' || error.code === 'ENOTDIR') return undefined;
+            throw new ArduinoSelectedToolPathError(directory, error);
+        });
+        return selected?.isDirectory() || selected?.isSymbolicLink();
+    };
     for (const stem of stems) {
         const directory = stem + version;
-        if ((await stat(directory).catch(() => null))?.isDirectory()) {
-            return toGlobPath(directory);
+        if (await installed(directory)) {
+            return resolveSelectedToolDirectory(directory);
         }
     }
 
@@ -157,8 +197,8 @@ async function findPinnedArduinoToolPath(
     if (distributionVersion) {
         for (const stem of stems) {
             const directory = stem + distributionVersion;
-            if ((await stat(directory).catch(() => null))?.isDirectory()) {
-                return toGlobPath(directory);
+            if (await installed(directory)) {
+                return resolveSelectedToolDirectory(directory);
             }
         }
     }
@@ -175,8 +215,8 @@ async function findPinnedArduinoToolPath(
             const matches = await glob(toGlobPath(prefix + '*'), { absolute: true });
             for (const directory of matches.sort()) {
                 if (/^\d+$/.test(path.basename(directory).slice(path.basename(prefix).length))
-                    && (await stat(directory).catch(() => null))?.isDirectory()) {
-                    return toGlobPath(directory);
+                    && await installed(directory)) {
+                    return resolveSelectedToolDirectory(directory);
                 }
             }
         }
@@ -256,6 +296,9 @@ export async function resolveArduinoToolPaths(
             throw error;
         }
         options.onWarning?.(`解析工具路径失败: ${error}`);
+        if (error instanceof ArduinoSelectedToolPathError) {
+            throw error;
+        }
     }
 
     return result;
