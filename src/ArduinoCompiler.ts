@@ -495,7 +495,7 @@ export class ArduinoCompiler {
         board: options.board,
         ...artifactTarget,
         toolVersions,
-        platformProperties: arduinoConfig.platform,
+        platformProperties: { 'upload.extra_flags': arduinoConfig.board?.['upload.extra_flags'], ...arduinoConfig.platform },
         sdkPath: arduinoConfig.platform?.['runtime.platform.path'],
         graphSemanticRevision: options.graphSemanticRevision,
         sourceDocumentSchemaVersion: options.sourceDocumentSchemaVersion,

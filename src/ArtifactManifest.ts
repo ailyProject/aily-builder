@@ -1,4 +1,5 @@
 import { createHash } from 'crypto';
+import { stageEsp32SpeechModel } from './Esp32PartitionData';
 import { mergeLegacyEsp32Flash } from './Esp32LegacyFlash';
 import { createReadStream } from 'fs';
 import fs from 'fs-extra';
@@ -13,6 +14,7 @@ export type ArtifactFileRole =
   | 'merged-flash'
   | 'bootloader'
   | 'partitions'
+  | 'partition-data'
   | 'ota-data-initializer'
   | 'elf'
   | 'map'
@@ -40,6 +42,7 @@ interface AdditionalDebugSourceSnapshot {
 export type Esp32FlashSegmentRole =
   | 'bootloader'
   | 'partition-table'
+  | 'partition-data'
   | 'ota-data-initializer'
   | 'application';
 
@@ -951,6 +954,7 @@ async function createEsp32FlashLayout(
   const fileRoles: Record<Esp32FlashSegmentRole, ArtifactFileRole> = {
     bootloader: 'bootloader',
     'partition-table': 'partitions',
+    'partition-data': 'partition-data',
     'ota-data-initializer': 'ota-data-initializer',
     application: 'application',
   };
@@ -1254,10 +1258,27 @@ export async function emitSimulationArtifactManifest(
       parseStorageSize(platformProperties['build.flash_size'], 'ESP32 build.flash_size'));
     files = await collectArtifactFiles(buildRoot);
   }
-  const primaryFile = choosePrimaryFile(buildRoot, files, options.primaryOutputPath);
-  const mergedFlash = files.find((file) => file.role === 'merged-flash');
+  let primaryFile = choosePrimaryFile(buildRoot, files, options.primaryOutputPath);
+  let mergedFlash = files.find((file) => file.role === 'merged-flash');
   if (target.architecture === 'esp32' && !mergedFlash) {
     throw new Error('ESP32 Artifact requires a merged flash image.');
+  }
+  if (target.architecture === 'esp32' && mergedFlash) {
+    const table = files.find(file => file.role === 'partitions');
+    if (!table) throw new Error('ESP32 Artifact is missing the partition table.');
+    const sdkImage = mergedFlash;
+    const model = await stageEsp32SpeechModel(platformProperties, buildRoot, table.path, sdkImage.path);
+    // A previous build or SDK hook can leave the upload-only file in this directory.
+    files = files.filter(file => file.path !== 'srmodels.bin');
+    if (model) {
+      mergedFlash = await inspectFile(buildRoot, model.imagePath, 'merged-flash');
+      files = files.filter(file => file !== sdkImage);
+      files.push(mergedFlash, await inspectFile(buildRoot, model.modelPath, 'partition-data'));
+      files.sort((left, right) => left.path.localeCompare(right.path));
+      if (primaryFile === sdkImage.path) primaryFile = mergedFlash.path;
+      uploadOffsets ??= parseEsp32MergeOffsets(platformProperties);
+      uploadOffsets.set('partition-data', model.offset);
+    }
   }
   const flashLayout = target.architecture === 'esp32' && mergedFlash
     ? await createEsp32FlashLayout(
