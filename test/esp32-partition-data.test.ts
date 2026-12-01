@@ -27,6 +27,7 @@ test('stages the selected SDK model at its physical upload offset, preserving th
     assert.equal(await stage(''), undefined);
     const staged = await stage(`0x100 "${path.join(root, 'srmodels.bin')}"`);
     assert.equal(staged!.offset, 256);
+    assert.equal(staged!.imagePath, path.join(root, 'aily-flash', 'main.merged.bin'));
     assert.deepEqual(await readFile(staged!.modelPath), model);
     const expected = Buffer.from(base);
     model.copy(expected, 256);

@@ -47,7 +47,7 @@ export async function stageEsp32SpeechModel(
     throw new Error('ESP-SR model conflicts with the SDK merged image.');
   }
   model.copy(image, offset);
-  const output = path.join(buildRoot, '.aily-flash');
+  const output = path.join(buildRoot, 'aily-flash');
   await fs.ensureDir(output);
   const temp = await fs.mkdtemp(path.join(output, 'staging-'));
   const imagePath = path.join(output, mergedFile);
