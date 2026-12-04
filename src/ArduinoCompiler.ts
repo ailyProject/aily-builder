@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { readArduinoSketch } from './ArduinoSketchSources';
 import { captureSketchSourceIdentity, sameSketchSourceIdentity, SketchInputBoundaryError, type SketchSourceIdentity } from './SketchSources';
 import fs from 'fs-extra';
@@ -438,7 +439,17 @@ export class ArduinoCompiler {
     const inputRecording = options.recordBuildInputs ? new BuildInputRecording({
       board: options.board, buildProperties: options.buildProperties || {},
       macros: options.buildMacros || [], toolVersions, simulationDebug: !!options.simulationDebug,
-      arduinoConfig, compileConfig, dependencies,
+      arduinoConfig, compileConfig,
+      dependencies: dependencies.map(({ headerInputs, ...dependency }) => {
+        if (!headerInputs) return dependency;
+
+        // Header lookup observations can span many megabytes. Bind every tuple in
+        // order without copying the complete analyzer index into the build record.
+        const digest = createHash('sha256');
+        for (const entry of headerInputs) digest.update(JSON.stringify(entry)).update('\n');
+
+        return { ...dependency, headerInputsSha256: digest.digest('hex') };
+      }),
     }, arduinoConfig.targetSelection) : undefined;
 
     // 8. 编译pipeline

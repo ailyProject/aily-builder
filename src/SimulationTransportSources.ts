@@ -236,7 +236,8 @@ async function requireS3Sdk(abi: SimulationTransportAbi | undefined, dependencie
   if (abi?.platformVersion !== '3.3.10' || !idfVersion || (ble && !normalSdk)
     || abi.toolVersions?.['esp-x32'] !== '14.2.0' || abi.toolVersions?.['esp-rv32'] !== undefined) {
     const sdk = ble ? '3.3.10/IDF 5.5.4' : '5.4.1/IDF 5.4.2 or 3.3.10/IDF 5.5.4';
-    throw new Error(`S3 ${provider} simulation requires exact Arduino 3.3.10, esp32s3-libs ${sdk} and esp-x32 14.2.0.`);
+    const library = sdkVersion ? 'esp32s3-libs@' + sdkVersion : 'esp32-arduino-libs@' + (abi?.toolVersions?.['esp32-arduino-libs'] ?? '?');
+    throw new Error(`S3 ${provider} simulation requires exact Arduino 3.3.10, esp32s3-libs ${sdk} and esp-x32 14.2.0. Selected: Arduino ${abi?.platformVersion ?? '?'}, ${library}, esp-x32 ${abi?.toolVersions?.['esp-x32'] ?? '?'}.`);
   }
   if ((abi.memoryType !== 'qio_opi' && (normalSdk || abi.memoryType !== 'qio_qspi')) || !abi.sdkPath || !abi.compilerSdkPath
     || [abi.sdkPath, abi.compilerSdkPath].some(value => !path.isAbsolute(value) || /[{}\x00-\x1f]/.test(value))) {
