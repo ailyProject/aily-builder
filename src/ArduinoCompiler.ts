@@ -61,6 +61,7 @@ export interface CompileOptions {
   buildProperties?: Record<string, string>;
   toolVersions?: Record<string, string>;
   buildMacros?: string[];
+  projectSourceRoots?: string[];
   preprocessResult?: PreprocessResult;
 }
 
@@ -114,7 +115,7 @@ export class ArduinoCompiler {
       this.logger.info('Generating compile configuration...');
       const compileConfig = this.compileConfigManager.parseCompileConfig(arduinoConfig, options.toolVersions);
       this.logger.info('Analyzing dependencies...');
-      const dependencies = await this.analyzer.preprocess(arduinoConfig, compileConfig.args);
+      const dependencies = await this.analyzer.preprocess(arduinoConfig, compileConfig.args, options.projectSourceRoots);
       this.logger.info('Dependency analysis completed.');
 
       // 输出分析
