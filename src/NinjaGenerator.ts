@@ -7,6 +7,7 @@ import { ArchiveCacheHit, getArchiveDependencyKey } from './ArchiveCloudCacheMan
 import { commandHasIncludePath, dedupeCompileIncludePaths } from './utils/CompileIncludePaths';
 import { archiveObjectSources, withoutUserHeaderDepfileOption } from './VerifiedArchiveInputs';
 import { type WindowsGccDepfile, wrapWindowsGccDepfileCommand } from './WindowsGccDepfile';
+import { PROJECT_SKETCH_DEPENDENCY_PREFIX } from './ArduinoSketchSources';
 
 export function localizeWindowsLinkPaths(flags: string, buildPath: string, platform = process.platform): string {
   if (platform !== 'win32' || !flags) return flags;
@@ -574,6 +575,9 @@ export class NinjaGenerator {
       });
       if (dependency) {
         const relativePath = path.relative(dependency.path, sourceFile);
+        if (dependencyName.startsWith(PROJECT_SKETCH_DEPENDENCY_PREFIX)) {
+          return path.join('sketch', dependencyName, `${relativePath}.o`);
+        }
         const prefixedFileName = relativePath.replace(/[\\/]/g, '_');
         return path.join('sketch', `${prefixedFileName}.o`);
       }

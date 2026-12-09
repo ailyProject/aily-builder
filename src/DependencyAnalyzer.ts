@@ -1,5 +1,8 @@
 import { resolveArduinoSketchLibraries } from './ArduinoSketchDependencies';
-import { collectArduinoSketchTabs, collectArduinoSketchSources } from './ArduinoSketchSources';
+import {
+  collectArduinoSketchTabs, collectArduinoSketchSources, collectProjectSketchSources,
+  PROJECT_SKETCH_DEPENDENCY_PREFIX,
+} from './ArduinoSketchSources';
 /**
  * DependencyAnalyzer resolves Arduino sketch, core, variant, and library
  * dependencies. Library internals are routed through LibraryIndexCache so
@@ -259,7 +262,7 @@ export class DependencyAnalyzer {
  * 包括分析sketch文件、核心SDK依赖、变体依赖和递归库依赖
  * @returns 返回包含所有依赖信息的配置对象
  */
-  async preprocess(arduinoConfig, compilerArguments?: CompilerArguments): Promise<any> {
+  async preprocess(arduinoConfig, compilerArguments?: CompilerArguments, projectSourceRoots: readonly string[] = []): Promise<any> {
     this.logger.verbose('Starting dependency analysis...');
     // A DependencyAnalyzer instance can be reused by callers. Analysis state belongs to
     // one preprocess session and must never leak into the next project/configuration.
@@ -287,6 +290,7 @@ export class DependencyAnalyzer {
     this.projectAndLibraryRoots = [
       process.env['SKETCH_DIR_PATH'] || (sketchPath && path.dirname(sketchPath)),
       coreLibrariesPath, ...librariesPaths, ...projectLibraryPaths,
+      ...projectSourceRoots,
       getGeneratedSketchSourceRoot()
     ].filter(Boolean).map(directory => path.resolve(directory));
     this.configurePlatformHeaderContext(arduinoConfig, compilerArguments, coreSDKPath, variantPath);
@@ -333,11 +337,16 @@ export class DependencyAnalyzer {
     // dependency so the compile phase consumes the exact files analyzed here.
     const generatedSketchSources = await collectGeneratedSketchSources();
     const sketchSources = sketchPath ? await collectArduinoSketchSources(sketchPath) : [];
+    const projectSources = sketchPath ? await collectProjectSketchSources(sketchPath, projectSourceRoots) : new Map<string, string[]>();
     if (sketchSources.length) {
       this.dependencyList.set('__arduino_sketch__', {
         name: '__arduino_sketch__', path: path.dirname(sketchPath!), type: 'sketch',
         includes: sketchSources, others: []
       });
+    }
+    for (const [index, [root, includes]] of [...projectSources].entries()) {
+      const name = `${PROJECT_SKETCH_DEPENDENCY_PREFIX}${index}`;
+      this.dependencyList.set(name, { name, path: root, type: 'sketch', includes, others: [] });
     }
     const generatedSketchSourceRoot = getGeneratedSketchSourceRoot();
     if (generatedSketchSourceRoot && generatedSketchSources.length > 0) {
@@ -381,7 +390,7 @@ export class DependencyAnalyzer {
       await this.resolveDependencies(includes, resolveA);
     }
 
-    for (const generatedSource of [...sketchSources, ...generatedSketchSources]) {
+    for (const generatedSource of [...projectSources.values()].flat().concat(generatedSketchSources)) {
       const translationUnitMacros = new Map(generatedSourceMacros);
       const includeFiles = await this.analyzeSketchUnit(generatedSource, translationUnitMacros);
       await this.resolveDependencies(includeFiles, resolveA, 0, 10, translationUnitMacros);
