@@ -1,6 +1,23 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { RecipeRunner, RecipeRunnerError } from '../src/RecipeRunner';
+import { prioritizeWindowsPowerShellModules, RecipeRunner, RecipeRunnerError } from '../src/RecipeRunner';
+
+test('Windows PowerShell recipes prefer their built-in modules without dropping caller modules', () => {
+  const legacy = 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\Modules';
+  const inherited = `C:\\Program Files\\PowerShell\\7\\Modules;D:\\工位 模块;${legacy.toLowerCase()}\\`;
+  const original = { SYSTEMROOT: 'C:\\Windows', PsModulePath: inherited };
+  const env = { ...original };
+  prioritizeWindowsPowerShellModules(env, 'C:/Windows/System32/WindowsPowerShell/v1.0/powershell.EXE', 'win32');
+  assert.deepEqual(env, {
+    SYSTEMROOT: 'C:\\Windows',
+    PSModulePath: `${legacy};C:\\Program Files\\PowerShell\\7\\Modules;D:\\工位 模块`,
+  });
+  for (const [executable, platform] of [['pwsh.exe', 'win32'], ['powershell.exe', 'darwin']] as const) {
+    const untouched = { ...original };
+    prioritizeWindowsPowerShellModules(untouched, executable, platform);
+    assert.deepEqual(untouched, original);
+  }
+});
 
 const windowsOnly = { skip: process.platform !== 'win32' };
 const objcopy = 'recipe.objcopy.bin.pattern';
