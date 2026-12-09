@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { CompileConfigManager } from '../src/CompileConfigManager';
+import { localizeWindowsLinkPaths } from '../src/NinjaGenerator';
 import { escapeQuotedDefines } from '../src/utils/escapeQuotes';
 
 test('Ninja compile arguments normalize Arduino string macros once', () => {
@@ -31,4 +32,15 @@ test('string macros keep C escapes and already escaped arguments', () => {
 
   assert.equal(escapeQuotedDefines(args), expected);
   assert.equal(escapeQuotedDefines(expected), expected);
+});
+
+test('the Windows Ninja link recipe uses relative paths for its map and own core archive', () => {
+  const buildPath = 'C:/aily-tests/小车 OLED 屏/.build';
+  const archive = buildPath.replaceAll('/', '\\') + '/core.a';
+  const flags = `"-Wl,--Map=${buildPath}/sketch.map" "-L${buildPath}/lib" "${archive}" "C:/vendor/core.a" "-Wl,--Map=C:/reports/other.map"`;
+  assert.equal(localizeWindowsLinkPaths(flags, buildPath, 'win32'),
+    `"-Wl,--Map=sketch.map" "-L${buildPath}/lib" core.a "C:/vendor/core.a" "-Wl,--Map=C:/reports/other.map"`);
+  assert.equal(localizeWindowsLinkPaths(flags, buildPath, 'darwin'), flags);
+  assert.equal(localizeWindowsLinkPaths('"-Wl,--Map={build.path}/{build.project_name}.map"', buildPath, 'win32'),
+    '"-Wl,--Map={build.project_name}.map"');
 });

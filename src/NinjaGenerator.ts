@@ -8,6 +8,32 @@ import { commandHasIncludePath, dedupeCompileIncludePaths } from './utils/Compil
 import { archiveObjectSources, withoutUserHeaderDepfileOption } from './VerifiedArchiveInputs';
 import { type WindowsGccDepfile, wrapWindowsGccDepfileCommand } from './WindowsGccDepfile';
 
+export function localizeWindowsLinkPaths(flags: string, buildPath: string, platform = process.platform): string {
+  if (platform !== 'win32' || !flags) return flags;
+
+  // Ninja runs in the build directory. Older Windows linkers can fail to open
+  // the same map through an absolute Unicode path.
+  const mapFlags = flags.replace(/(^|\s)("-Wl,--Map=([^"\r\n]+)"|-Wl,--Map=([^\s"]+))(?=\s|$)/g,
+    (argument, leading: string, flag: string, quoted: string | undefined, unquoted: string | undefined) => {
+      const output = quoted ?? unquoted!;
+      const mapPath = output.replace(/^\{build\.path\}(?=[\\/])/, buildPath);
+      if (!path.win32.isAbsolute(mapPath)) return argument;
+      const relative = path.win32.relative(buildPath, mapPath);
+      if (!/^[^\\/,:]+\.map$/i.test(relative)) return argument;
+      const local = `-Wl,--Map=${relative}`;
+      return leading + (flag.startsWith('"') ? `"${local}"` : local);
+    });
+
+  // The generated core archive is also a Ninja target in this directory.
+  // Keep external archives and linker search paths unchanged.
+  return mapFlags.replace(/(^|\s)(?:"([^"\r\n]+[\\/]core\.a)"|([^"\s]+[\\/]core\.a))(?=\s|$)/gi,
+    (argument, leading: string, quoted: string | undefined, unquoted: string | undefined) => {
+      const archive = quoted ?? unquoted!;
+      return path.win32.isAbsolute(archive) && path.win32.relative(buildPath, archive).toLowerCase() === 'core.a'
+        ? leading + 'core.a' : argument;
+    });
+}
+
 export interface NinjaRule {
   name: string;
   command: string;
@@ -163,7 +189,7 @@ export class NinjaGenerator {
       
       // 添加编译器标志
       if (platform['compiler.c.elf.flags']) {
-        let flags = platform['compiler.c.elf.flags'];
+        let flags = localizeWindowsLinkPaths(platform['compiler.c.elf.flags'], this.buildPath);
         // 使用 CompileConfigManager 正确处理单引号括起来的宏定义
         flags = this.compileConfigManager.escapeCompilerArgs(flags);
         this.ninjaFile.variables.compiler_c_elf_flags = flags;
@@ -309,7 +335,7 @@ export class NinjaGenerator {
     // 链接规则
     this.ninjaFile.rules.push({
       name: 'link',
-      command: this.formatCommand(this.compileConfig.args.ld, {
+      command: this.formatCommand(localizeWindowsLinkPaths(this.compileConfig.args.ld, this.buildPath), {
         compiler: '$ld',
         inputs: '$in',
         output: '$out',

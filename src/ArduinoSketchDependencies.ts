@@ -59,7 +59,8 @@ export async function resolveArduinoSketchLibraries(
     const includeArguments = dedupeCompileIncludePaths(includePaths
       .filter(directory => !commandHasIncludePath(expanded, directory)).map(directory => ({ path: directory })))
       .map(directory => `-I${directory.path}`);
-    const command = splitQuotedArguments(expanded).flatMap(argument =>
+    // Match the build macros appended to each translation unit by CompileConfigManager.
+    const command = splitQuotedArguments([expanded, platform['build.macros']].filter(Boolean).join(' ')).flatMap(argument =>
       argument === '%INCLUDE_PATHS%' ? includeArguments : [argument]);
     const executable = command.shift()!;
     const args: string[] = [];
