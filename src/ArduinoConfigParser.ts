@@ -31,6 +31,8 @@ import {
     resolveArduinoUploadCommand
 } from './ArduinoUploadCommand';
 
+export const esp32BoardPartitionsProperty = 'aily.partitions.board';
+
 export interface FQBNObject {
     package: string;
     platform: string;
@@ -194,6 +196,16 @@ export class ArduinoConfigParser {
         });
 
         const rawPlatformProperties = loadArduinoProperties(platformFiles.platformTxtPath);
+        if (fqbnObj.platform === 'esp32' && buildProperties[esp32BoardPartitionsProperty] === 'true') {
+            // Keep the SDK's platform and board-variant recipes, but do not let a saved
+            // sketch CSV override an explicitly managed board partition selection.
+            for (const [key, pattern] of Object.entries(rawPlatformProperties)) {
+                if (/^recipe\.hooks\.prebuild\.[^.]+\.pattern(?:\.(?:linux|macosx|windows))?$/.test(key)
+                    && /\{build\.source\.path\}["']?[/\\]partitions\.csv/i.test(pattern)) {
+                    delete rawPlatformProperties[key];
+                }
+            }
+        }
         Object.assign(generatedProperties, await resolveArduinoToolPaths({
             platformProperties: rawPlatformProperties,
             boardProperties,

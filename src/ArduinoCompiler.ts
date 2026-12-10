@@ -10,7 +10,7 @@ import { sanitizeObjectPaths } from './utils/ShortPath';
 import { collectPackageIdentitiesFromPaths, extractPackageIdentityFromPath } from './utils/PackageIdentity';
 import { RecipeRunner, RecipeRunnerError } from './RecipeRunner';
 import type { ArduinoUploadCommand } from './ArduinoUploadCommand';
-import { readEsp32AppCapacity, type Esp32AppCapacity } from './Esp32AppCapacity';
+import { readEsp32AppCapacity, validateEsp32PartitionLayout, type Esp32AppCapacity } from './Esp32AppCapacity';
 
 export interface ExecutableSectionSize {
   name: string;
@@ -61,6 +61,7 @@ export interface CompileOptions {
   buildProperties?: Record<string, string>;
   toolVersions?: Record<string, string>;
   buildMacros?: string[];
+  projectSourceRoots?: string[];
   preprocessResult?: PreprocessResult;
 }
 
@@ -114,7 +115,7 @@ export class ArduinoCompiler {
       this.logger.info('Generating compile configuration...');
       const compileConfig = this.compileConfigManager.parseCompileConfig(arduinoConfig, options.toolVersions);
       this.logger.info('Analyzing dependencies...');
-      const dependencies = await this.analyzer.preprocess(arduinoConfig, compileConfig.args);
+      const dependencies = await this.analyzer.preprocess(arduinoConfig, compileConfig.args, options.projectSourceRoots);
       this.logger.info('Dependency analysis completed.');
 
       // 输出分析
@@ -266,6 +267,8 @@ export class ArduinoCompiler {
     if (reusedPreprocessResult) {
       await this.runGlobalPrebuild(arduinoConfig, options.buildPath);
     }
+
+    await validateEsp32PartitionLayout(arduinoConfig, options.buildPath);
 
     // 准备构建目录（将 sketch.ino 转换为 sketch.cpp）
     // Recompute the derived source every time without touching unchanged bytes.

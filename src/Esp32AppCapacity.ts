@@ -1,8 +1,9 @@
 import fs from 'fs-extra';
 import path from 'path';
 import { createHash } from 'crypto';
-import { expandRecipeProperties, splitQuotedArguments } from './RecipeRunner';
+import { expandRecipeProperties, RecipeRunner, splitQuotedArguments } from './RecipeRunner';
 import { resolveArduinoUploadCommand } from './ArduinoUploadCommand';
+import { toHostPathKey } from './utils/HostPlatform';
 
 export interface Esp32Partition {
   name: string;
@@ -103,6 +104,66 @@ function uploadOffset(command: string, imageFile: string, buildPath: string): nu
   return [...offsets][0];
 }
 
+function isEsp32Target(config: Esp32CapacityConfig): boolean {
+  const platform = config?.platform || {};
+  return String(platform['build.arch'] || '').toUpperCase() === 'ESP32'
+    || /^esp32(?:[a-z0-9]+)?$/i.test(String(platform['build.mcu'] || ''))
+    || config?.fqbnParsed?.platform === 'esp32';
+}
+
+const partitionRecipe = 'recipe.objcopy.partitions.bin.pattern';
+
+function resolvePartitionBinary(platform: Readonly<Record<string, string>>, buildPath: string): string {
+  const pattern = platform[partitionRecipe];
+  const args = pattern ? splitQuotedArguments(expandRecipeProperties(pattern, platform)) : [];
+  return path.resolve(buildPath, args.length ? args[args.length - 1] : `${platform['build.project_name'] || 'sketch'}.partitions.bin`);
+}
+
+function flashBytes(platform: Readonly<Record<string, string>>): number {
+  const match = /^(\d+)\s*(m(?:ib|b)?|k(?:ib|b)?|b)?$/i.exec((platform['build.flash_size'] || '').trim());
+  if (!match) return 0;
+  const unit = match[2]?.[0].toLowerCase();
+  return Number(match[1]) * (unit === 'm' ? 1024 ** 2 : unit === 'k' ? 1024 : 1);
+}
+
+function assertPartitionsFitFlash(partitions: Esp32Partition[], platform: Readonly<Record<string, string>>): void {
+  const capacity = flashBytes(platform);
+  if (!capacity) return;
+  const beyondFlash = partitions.find(partition => partition.offset + partition.size > capacity);
+  if (beyondFlash) {
+    const end = beyondFlash.offset + beyondFlash.size;
+    throw new Error(`ESP32_PARTITION_FLASH_CAPACITY: ESP32 partition "${beyondFlash.name}" ends at 0x${end.toString(16)}, beyond the configured flash size (${platform['build.flash_size']}, 0x${capacity.toString(16)} bytes). Select a compatible partition scheme or flash size.`);
+  }
+}
+
+/** Confirm the SDK-selected layout before dispatching compiler work. */
+export async function validateEsp32PartitionLayout(config: Esp32CapacityConfig, buildPath: string): Promise<void> {
+  const platform = config.platform || {};
+  if (!isEsp32Target(config) || !flashBytes(platform) || !platform[partitionRecipe]
+    || !await fs.pathExists(path.join(buildPath, 'partitions.csv'))) return;
+
+  const binary = resolvePartitionBinary(platform, buildPath);
+  // Preflight is safe only for a build-owned output. Other platform recipes
+  // still have their final partition table validated before returning success.
+  if (toHostPathKey(path.dirname(binary)) !== toHostPathKey(path.resolve(buildPath))) return;
+  const existing = await fs.lstat(binary).catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== 'ENOENT') throw error;
+    return undefined;
+  });
+  if (existing && (!existing.isFile() || existing.nlink !== 1)) return;
+
+  const runner = new RecipeRunner(platform, { cwd: buildPath, env: process.env, windowsHide: true });
+  try {
+    await runner.runRecipe(partitionRecipe);
+    assertPartitionsFitFlash(parseEsp32Partitions(await fs.readFile(binary)), platform);
+  } catch (error) {
+    await fs.unlink(binary).catch((unlinkError: NodeJS.ErrnoException) => {
+      if (unlinkError.code !== 'ENOENT') throw unlinkError;
+    });
+    throw error;
+  }
+}
+
 export async function readEsp32AppCapacity(
   arduinoConfig: Esp32CapacityConfig,
   buildPath: string,
@@ -110,23 +171,18 @@ export async function readEsp32AppCapacity(
   uploadCommand?: string
 ): Promise<Esp32AppCapacity | undefined> {
   const platform = arduinoConfig?.platform || {};
-  const isEsp32 = String(platform['build.arch'] || '').toUpperCase() === 'ESP32'
-    || /^esp32(?:[a-z0-9]+)?$/i.test(String(platform['build.mcu'] || ''))
-    || arduinoConfig?.fqbnParsed?.platform === 'esp32';
   // No filesystem reads or partition assumptions for AVR/STM32/other platforms.
-  if (!isEsp32) return undefined;
+  if (!isEsp32Target(arduinoConfig)) return undefined;
 
   const name = platform['build.project_name'] || 'sketch';
-  const pattern = platform['recipe.objcopy.partitions.bin.pattern'];
-  const tableArgs = pattern ? splitQuotedArguments(expandRecipeProperties(pattern, platform)) : [];
-  const partitionFile = path.resolve(buildPath, tableArgs.length
-    ? tableArgs[tableArgs.length - 1] : `${name}.partitions.bin`);
+  const partitionFile = resolvePartitionBinary(platform, buildPath);
   const imageFile = finalOutputPath?.toLowerCase().endsWith('.bin') && !/\.merged\.bin$/i.test(finalOutputPath)
     ? path.resolve(buildPath, finalOutputPath) : path.resolve(buildPath, `${name}.bin`);
   const command = uploadCommand || resolveArduinoUploadCommand({ board: arduinoConfig.board || {}, platform })?.command;
   if (!command) throw new Error('ESP32 APP capacity requires the selected upload recipe');
   const offset = uploadOffset(command, imageFile, buildPath);
   const partitions = parseEsp32Partitions(await fs.readFile(partitionFile));
+  assertPartitionsFitFlash(partitions, platform);
   let target: Esp32Partition;
   const targetMode = offset === undefined ? 'ota' : 'fixed';
   if (offset !== undefined) {

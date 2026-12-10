@@ -1,4 +1,5 @@
 import { spawn } from 'child_process';
+import { win32 } from 'path';
 import {
   expandArduinoProperty,
   type ArduinoPropertySource,
@@ -276,6 +277,28 @@ function getEnvironmentValue(
     }
   }
   return undefined;
+}
+
+export function prioritizeWindowsPowerShellModules(
+  env: NodeJS.ProcessEnv,
+  executable: string,
+  platform = process.platform
+): void {
+  if (platform !== 'win32' || !['powershell', 'powershell.exe'].includes(executableBaseName(executable))) return;
+
+  const systemRoot = getEnvironmentValue(env, 'SystemRoot');
+  const modulePath = getEnvironmentValue(env, 'PSModulePath');
+  if (!systemRoot || !modulePath) return;
+
+  // Windows PowerShell 5.1 must resolve its built-in modules before any
+  // incompatible modules inherited from a PowerShell 7 parent.
+  const builtIn = win32.join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'Modules');
+  const normalized = (entry: string) => win32.normalize(entry).replace(/\\+$/, '').toLowerCase();
+  const entries = modulePath.split(';').filter(entry => normalized(entry) !== normalized(builtIn));
+  for (const key of Object.keys(env)) {
+    if (key.toLowerCase() === 'psmodulepath') delete env[key];
+  }
+  env.PSModulePath = [builtIn, ...entries].join(';');
 }
 
 /**
@@ -561,6 +584,7 @@ export class RecipeRunner {
     const stderrTarget = options.stderr ?? this.defaults.stderr;
     const windowsHide = options.windowsHide ?? this.defaults.windowsHide ?? true;
     const invocation = prepareSpawnInvocation(prepared, env);
+    prioritizeWindowsPowerShellModules(env, invocation.executable);
 
     if (signal?.aborted) {
       throw new RecipeRunnerError(`Recipe execution was aborted: ${recipeKey}`, {

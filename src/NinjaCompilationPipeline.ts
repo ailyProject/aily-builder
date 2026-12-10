@@ -1,4 +1,5 @@
 import fs from 'fs-extra';
+import { PROJECT_SKETCH_DEPENDENCY_PREFIX } from './ArduinoSketchSources';
 import path from 'path';
 import { execFile, spawn } from 'child_process';
 import { promisify } from 'util';
@@ -593,7 +594,7 @@ export class NinjaCompilationPipeline {
     const result = new Map<string, string>();
     const roots = new Set<string>();
     for (const dependency of this.dependencies) {
-      if (dependency.path) {
+      if (dependency.path && !dependency.name.startsWith(PROJECT_SKETCH_DEPENDENCY_PREFIX)) {
         roots.add(path.resolve(dependency.path));
       }
     }
@@ -672,7 +673,8 @@ export class NinjaCompilationPipeline {
       }
 
       const dependency = this.dependencies
-        .filter(dep => dep.name !== GENERATED_SKETCH_DEPENDENCY_NAME && this.isPathWithin(dep.path, source))
+        .filter(dep => dep.name !== GENERATED_SKETCH_DEPENDENCY_NAME
+          && !dep.name.startsWith(PROJECT_SKETCH_DEPENDENCY_PREFIX) && this.isPathWithin(dep.path, source))
         .sort((left, right) => path.resolve(right.path).length - path.resolve(left.path).length)[0];
       if (!dependency) {
         this.logger.warn(`Hook generated source is outside known dependency roots: ${source}`);

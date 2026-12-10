@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { Command } from 'commander';
 import { ArduinoCompiler, PreprocessResult } from './src/ArduinoCompiler';
+import { esp32BoardPartitionsProperty } from './src/ArduinoConfigParser';
 import { ArduinoUploader } from './src/ArduinoUploader';
 import { Logger } from './src/utils/Logger';
 import { CacheManager } from './src/CacheManager';
@@ -16,6 +17,7 @@ import packageJson from './package.json';
 const program = new Command();
 const logger = new Logger();
 const verifiedLocalArchiveCacheOption = '--verified-local-archive-cache';
+const sketchSourceRootOption = '--sketch-source-root';
 
 function isTruthyEnv(name: string): boolean {
   const value = process.env[name];
@@ -120,7 +122,9 @@ program
       schemaVersion: 1,
       capabilities: {
         verifiedLocalArchiveCache: { schemaVersion: 1, cliOption: verifiedLocalArchiveCacheOption },
-        projectLibraryPaths: { schemaVersion: 1, cliOption: '--project-library-path' }
+        projectLibraryPaths: { schemaVersion: 1, cliOption: '--project-library-path' },
+        projectSketchSources: { schemaVersion: 1, cliOption: sketchSourceRootOption },
+        esp32BoardPartitions: { schemaVersion: 1, buildProperty: esp32BoardPartitionsProperty }
       }
     }));
   });
@@ -138,6 +142,7 @@ program
     return libraries;
   }, [])
   .option('--project-library-path <path>', 'Explicit project library path (repeatable)', (val, libraries) => [...libraries, val], [])
+  .option(`${sketchSourceRootOption} <path>`, 'Compile additional project sources under this directory (repeatable)', (val, roots) => [...roots, val], [])
   .option('--build-property <key=value>', 'Additional build property', (val, memo) => {
     const [key, value] = val.split('=');
     memo[key] = value;
@@ -307,6 +312,7 @@ program
         ...(options.boardOptions || {}) // 将 board-options 合并到 build-properties
       },
       buildMacros: options.buildMacros || [],
+      projectSourceRoots: options.sketchSourceRoot,
       toolVersions: toolVersions,
       jobs: parseInt(options.jobs),
       verbose: options.verbose,
@@ -365,6 +371,7 @@ program
     return libraries;
   }, [])
   .option('--project-library-path <path>', 'Explicit project library path (repeatable)', (val, libraries) => [...libraries, val], [])
+  .option(`${sketchSourceRootOption} <path>`, 'Collect additional project sources under this directory (repeatable)', (val, roots) => [...roots, val], [])
   .option('--build-property <key=value>', 'Additional build property', (val, memo) => {
     const [key, value] = val.split('=');
     memo[key] = value;
@@ -489,6 +496,7 @@ Note: This command only performs preprocessing without actual compilation.
         ...(options.boardOptions || {})
       },
       buildMacros: options.buildMacros || [],
+      projectSourceRoots: options.sketchSourceRoot,
       toolVersions: toolVersions,
       verbose: options.verbose
     };
