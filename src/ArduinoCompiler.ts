@@ -10,7 +10,7 @@ import { sanitizeObjectPaths } from './utils/ShortPath';
 import { collectPackageIdentitiesFromPaths, extractPackageIdentityFromPath } from './utils/PackageIdentity';
 import { RecipeRunner, RecipeRunnerError } from './RecipeRunner';
 import type { ArduinoUploadCommand } from './ArduinoUploadCommand';
-import { readEsp32AppCapacity, type Esp32AppCapacity } from './Esp32AppCapacity';
+import { readEsp32AppCapacity, validateEsp32PartitionLayout, type Esp32AppCapacity } from './Esp32AppCapacity';
 
 export interface ExecutableSectionSize {
   name: string;
@@ -267,6 +267,8 @@ export class ArduinoCompiler {
     if (reusedPreprocessResult) {
       await this.runGlobalPrebuild(arduinoConfig, options.buildPath);
     }
+
+    await validateEsp32PartitionLayout(arduinoConfig, options.buildPath);
 
     // 准备构建目录（将 sketch.ino 转换为 sketch.cpp）
     // Recompute the derived source every time without touching unchanged bytes.

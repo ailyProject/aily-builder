@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import test, { TestContext } from 'node:test';
-import { parseEsp32Partitions, readEsp32AppCapacity, selectEsp32AppPartition, Esp32Partition } from '../src/Esp32AppCapacity';
+import { parseEsp32Partitions, readEsp32AppCapacity, selectEsp32AppPartition, validateEsp32PartitionLayout, Esp32Partition } from '../src/Esp32AppCapacity';
 
 function app(name = 'factory', offset = 0x10000, size = 4096, subtype = 0): Esp32Partition {
   return { name, type: 0, subtype, offset, size };
@@ -97,6 +97,33 @@ test('fqbn identifies ESP32 when an older cached platform lacks MCU/architecture
   const f = await fixture(t); delete f.platform['build.arch'];
   const result = await readEsp32AppCapacity({ platform: f.platform, fqbnParsed: { platform: 'esp32' } }, f.root, f.imageFile, f.upload(0x10000));
   assert.equal(result?.maxBytes, 4096);
+});
+
+test('effective flash size bounds data partitions as well as APP partitions', async t => {
+  const f = await fixture(t, [app(), { name: 'coredump', type: 1, subtype: 3, offset: 0x7f0000, size: 0x10000 }]);
+  f.platform['build.flash_size'] = '8MB';
+  const read = () => readEsp32AppCapacity({ platform: f.platform }, f.root, f.imageFile, f.upload(0x10000));
+  assert.equal((await read())?.maxBytes, 4096, 'partition end may equal flash capacity');
+  f.platform['build.flash_size'] = '4MB';
+  await assert.rejects(read, /coredump.*0x800000.*4MB/);
+});
+
+test('partition preflight leaves external and hard-linked output paths alone', async t => {
+  const f = await fixture(t);
+  const build = path.join(f.root, 'build');
+  const external = path.join(f.root, 'sketch.partitions.bin');
+  const linked = path.join(build, 'linked.partitions.bin');
+  await fs.mkdir(build);
+  await fs.writeFile(path.join(build, 'partitions.csv'), 'input');
+  await fs.link(external, linked);
+  const original = await fs.readFile(external);
+  f.platform['build.flash_size'] = '4MB';
+  for (const binary of [external, linked]) {
+    // The unavailable program would fail if preflight attempted the recipe.
+    f.platform['recipe.objcopy.partitions.bin.pattern'] = `unavailable-partition-tool "${binary}"`;
+    await validateEsp32PartitionLayout({ platform: f.platform }, build);
+    assert.deepEqual(await fs.readFile(binary), original);
+  }
 });
 
 test('target factory is not constrained by a smaller non-target test or rescue image', async t => {

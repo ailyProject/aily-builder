@@ -208,6 +208,32 @@ for (const imageBytes of [0xffff, 0x10000, 0x10001]) {
   });
 }
 
+test('ESP32: an oversized selected table fails before the compilation pipeline', async t => {
+  const fixture = await esp32Fixture(t, 4096, [
+    { name: 'factory', subtype: 0, offset: 0x10000, size: 0x10000 },
+    { name: 'oversized', subtype: 0, offset: 0x7f0000, size: 0x10000 },
+  ]);
+  await fs.writeFile(path.join(fixture.root, 'partitions.csv'), 'SDK prebuild selected this input');
+  const script = path.join(fixture.root, 'make-partitions.cjs');
+  const partitionBytes = await fs.readFile(path.join(fixture.root, 'sketch.partitions.bin'));
+  await fs.writeFile(script,
+    `require('node:fs').writeFileSync(process.argv[2], Buffer.from('${partitionBytes.toString('hex')}', 'hex'));\n`);
+  const platform = fixture.options.preprocessResult!.arduinoConfig.platform;
+  platform['build.flash_size'] = '4MB';
+  platform['recipe.objcopy.partitions.bin.pattern'] = `"${process.execPath}" "${script}" "{build.path}/sketch.partitions.bin"`;
+  const logger = new QuietLogger();
+  const compiler = compilerFor(fixture, logger);
+  let dispatched = false;
+  (compiler as any).ninjaPipeline.compile = async () => { dispatched = true; };
+  const result = await compiler.compile(fixture.options);
+  assert.equal(dispatched, false);
+  assert.equal(result.success, false);
+  assert.match(result.error!, /oversized.*0x800000.*4MB/);
+  assert.equal(result.outFilePath, undefined);
+  assert.equal(logger.progressEvents.some(event => event.status === 'complete'), false);
+  await assert.rejects(() => fs.stat(path.join(fixture.root, 'sketch.partitions.bin')), /ENOENT/);
+});
+
 for (const missingFile of ['sketch.bin', 'sketch.partitions.bin']) {
   test(`ESP32: missing ${missingFile} fails instead of using the SDK limit`, async t => {
     const fixture = await esp32Fixture(t, 512);

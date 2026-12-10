@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { Command } from 'commander';
 import { ArduinoCompiler, PreprocessResult } from './src/ArduinoCompiler';
+import { esp32BoardPartitionsProperty } from './src/ArduinoConfigParser';
 import { ArduinoUploader } from './src/ArduinoUploader';
 import { Logger } from './src/utils/Logger';
 import { CacheManager } from './src/CacheManager';
@@ -122,7 +123,8 @@ program
       capabilities: {
         verifiedLocalArchiveCache: { schemaVersion: 1, cliOption: verifiedLocalArchiveCacheOption },
         projectLibraryPaths: { schemaVersion: 1, cliOption: '--project-library-path' },
-        projectSketchSources: { schemaVersion: 1, cliOption: sketchSourceRootOption }
+        projectSketchSources: { schemaVersion: 1, cliOption: sketchSourceRootOption },
+        esp32BoardPartitions: { schemaVersion: 1, buildProperty: esp32BoardPartitionsProperty }
       }
     }));
   });
