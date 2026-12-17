@@ -8,6 +8,8 @@ import native from 'node:fs/promises';
 import { LibraryIndexCache, dependencyInputIdentity } from '../src/LibraryIndexCache';
 import { publishAtomicJsonCache } from '../src/AtomicJsonCache';
 
+const windowsAttemptLimit = 6 * 12;
+
 async function fixture(t: TestContext) {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'aily-atomic-json-')));
   t.after(async () => {
@@ -62,14 +64,14 @@ async function withReaders(file: string, values: Map<string, unknown>, publish: 
 test('Windows sharing contention retries atomic replacement while readers retain complete JSON', { skip: process.platform !== 'win32' }, async t => {
   const f = await fixture(t), actualRename = native.rename.bind(native), actualUnlink = native.unlink.bind(native);
   const sources = new Set<string>();
-  const codes = ['EPERM', 'EACCES', 'EBUSY'];
+  // Hold the destination beyond the old six-attempt limit, across two bursts.
+  const codes = Array.from({ length: 15 }, (_, i) => ['EPERM', 'EACCES', 'EBUSY'][i % 3]);
   let attempts = 0;
   mockUnlink(t, async (file: string) => { assert.notEqual(file, f.file); return actualUnlink(file); });
   mockRename(t, async (source: string, destination: string) => {
     if (destination !== f.file) return actualRename(source, destination);
     sources.add(source);
-    const record = await fs.readJSON(source);
-    assert.equal(record.generation, 'new');
+    if (attempts === 0) assert.deepEqual(await fs.readJSON(source), f.value('new'));
     if (attempts++ < codes.length) {
       assert.equal((await fs.readJSON(f.file)).generation, 'old');
       throw error(codes[attempts - 1]);
@@ -78,7 +80,7 @@ test('Windows sharing contention retries atomic replacement while readers retain
   });
   await withReaders(f.file, new Map(['old', 'new'].map(id => [id, f.value(id)])), () => f.makeCache().writeCache(f.file, f.value('new')));
   assert.equal((await fs.readJSON(f.file)).generation, 'new');
-  assert.ok(attempts >= 4 && attempts <= 6, 'Three injected conflicts plus any real sharing contention stay bounded');
+  assert.ok(attempts > codes.length && attempts <= windowsAttemptLimit, 'Injected conflicts and real sharing contention stay bounded');
   assert.equal(sources.size, 1, 'Retries must publish the same complete temporary file');
   assert.deepEqual(f.messages, []);
   assert.deepEqual(await fs.readdir(path.dirname(f.file)), ['record.json']);
@@ -91,7 +93,7 @@ test('Windows retry exhaustion preserves the prior record and cleans only the fa
   let attempts = 0;
   mockRename(t, async () => { attempts++; throw error('EACCES'); });
   await withReaders(f.file, new Map([['old', f.value('old')]]), () => f.makeCache().writeCache(f.file, f.value('new')));
-  assert.equal(attempts, 6, 'Transient replacement contention must have a fixed attempt bound');
+  assert.equal(attempts, windowsAttemptLimit, 'Transient replacement contention must have a fixed attempt bound');
   assert.deepEqual(await fs.readFile(f.file), before);
   assert.equal(await fs.readFile(foreign, 'utf8'), 'another writer owns these bytes');
   assert.deepEqual((await fs.readdir(path.dirname(f.file))).sort(), ['another-writer.tmp', 'record.json']);
@@ -112,36 +114,66 @@ test('a permanent rename error is reported once without deleting a valid destina
   assert.deepEqual(await fs.readdir(path.dirname(f.file)), ['record.json']);
 });
 
-test('overlapping independent cache instances retry their own complete files without a shared process lock', { skip: process.platform !== 'win32' }, async t => {
+async function checkOverlappingWriters(t: TestContext, failLeft: boolean) {
   const f = await fixture(t), actualRename = native.rename.bind(native);
   let release!: () => void;
-  let releaseLeft!: () => void;
+  let finishLeft!: () => void;
   const firstAttempts = new Promise<void>(resolve => { release = resolve; });
-  const leftCommitted = new Promise<void>(resolve => { releaseLeft = resolve; });
+  const leftFinished = new Promise<void>(resolve => { finishLeft = resolve; });
   const attempts = new Map<string, number>();
+  const generations = new Map<string, string>();
   mockRename(t, async (source: string, destination: string) => {
     const seen = attempts.get(source) || 0;
     attempts.set(source, seen + 1);
     if (seen === 0) {
+      generations.set(source, (await fs.readJSON(source)).generation);
       if (attempts.size === 2) release();
       await firstAttempts;
       throw error('EPERM');
     }
-    const value = await fs.readJSON(source);
-    if (value.generation === 'right') await leftCommitted;
+    if (generations.get(source) === 'right') await leftFinished;
+    else if (failLeft) throw error('EBUSY');
     await actualRename(source, destination);
-    if (value.generation === 'left') releaseLeft();
   });
   await withReaders(f.file, new Map(['old', 'left', 'right'].map(id => [id, f.value(id)])), async () => {
     await Promise.all([
-      f.makeCache().writeCache(f.file, f.value('left')),
-      f.makeCache().writeCache(f.file, f.value('right')),
+      // A failed writer must also release its peer so the assertions report the failure.
+      f.makeCache().writeCache(f.file, f.value('left')).finally(() => { release(); finishLeft(); }),
+      f.makeCache().writeCache(f.file, f.value('right')).finally(release),
     ]);
   });
   assert.equal(attempts.size, 2);
-  assert.ok([...attempts.values()].every(count => count >= 2 && count <= 6));
+  assert.ok([...attempts.values()].every(count => count >= 2 && count <= windowsAttemptLimit));
   assert.equal((await fs.readJSON(f.file)).generation, 'right', 'The last successful replacement wins');
-  assert.deepEqual(f.messages, []);
+  if (failLeft) {
+    assert.equal(f.messages.length, 1);
+    assert.match(f.messages[0], /EBUSY/);
+  } else {
+    assert.deepEqual(f.messages, []);
+  }
+  assert.deepEqual(await fs.readdir(path.dirname(f.file)), ['record.json']);
+}
+
+const windowsOnly = { skip: process.platform !== 'win32', timeout: 10000 };
+test('overlapping independent cache instances retry their own complete files without a shared process lock',
+  windowsOnly, t => checkOverlappingWriters(t, false));
+test('a writer that exhausts its retries does not strand another publisher or delete its temporary file',
+  windowsOnly, t => checkOverlappingWriters(t, true));
+
+test('competing JSON publishers keep complete records visible to a continuous reader', async t => {
+  const f = await fixture(t);
+  const values = new Map(['old', 'left', 'right'].map(id => [id, f.value(id)]));
+  await withReaders(f.file, values, async () => {
+    for (let round = 0; round < 8; round++) {
+      await Promise.all([
+        publishAtomicJsonCache(f.file, values.get('left')),
+        publishAtomicJsonCache(f.file, values.get('right')),
+      ]);
+    }
+  });
+  const result = await fs.readJSON(f.file);
+  assert.notEqual(result.generation, 'old');
+  assert.deepEqual(result, values.get(result.generation));
   assert.deepEqual(await fs.readdir(path.dirname(f.file)), ['record.json']);
 });
 

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -64,3 +65,46 @@ for (const extension of ['ino', 'cpp'] as const) {
     if (sourceMode !== undefined) assert.equal((await fs.stat(staged)).mode & 0o777, sourceMode);
   });
 }
+
+test('Ninja rebuilds a changed .cpp with a backdated source timestamp exactly once', {
+  skip: process.platform !== 'win32' && !(process.platform === 'darwin' && process.arch === 'arm64'),
+}, async t => {
+  const cwd = await fs.mkdtemp(path.join(os.tmpdir(), 'aily-ninja-sketch-'));
+  t.after(() => fs.rm(cwd, { recursive: true, force: true }));
+  const ninja = path.resolve(__dirname, '../ninja', process.platform === 'win32' ? 'ninja.exe' : 'ninja');
+  const run = () => execFileSync(ninja, ['built.txt'], { cwd, encoding: 'utf8', windowsHide: true });
+  const source = path.join(cwd, 'input.cpp');
+  const staged = path.join(cwd, 'sketch.cpp');
+  const built = path.join(cwd, 'built.txt');
+  const compiler = new ArduinoCompiler(new Logger()) as unknown as {
+    stageBuildSourceIfChanged(filename: string, bytes: Buffer, copyFrom: string): Promise<void>;
+  };
+  const backdate = (file: string, year: number) => {
+    const time = new Date(Date.UTC(year, 0, 1));
+    return fs.utimes(file, time, time);
+  };
+  const stage = async (code: string) => {
+    const bytes = Buffer.from(code);
+    await fs.writeFile(source, bytes);
+    await backdate(source, 2020);
+    await compiler.stageBuildSourceIfChanged(staged, bytes, source);
+  };
+  await fs.writeFile(path.join(cwd, 'build.ninja'), [
+    'rule capture',
+    `  command = "${process.execPath}" -e "const fs=require('fs'); fs.writeFileSync('$out', fs.readFileSync('$in'))"`,
+    'build built.txt: capture sketch.cpp',
+    '',
+  ].join('\n'));
+
+  await stage('delay(1);');
+  await backdate(staged, 2021);
+  run();
+  assert.equal(await fs.readFile(built, 'utf8'), 'delay(1);');
+  await backdate(built, 2022);
+  assert.match(run(), /no work to do/);
+  await stage('delay(2);');
+  run();
+  assert.equal(await fs.readFile(built, 'utf8'), 'delay(2);');
+  await stage('delay(2);');
+  assert.match(run(), /no work to do/);
+});
