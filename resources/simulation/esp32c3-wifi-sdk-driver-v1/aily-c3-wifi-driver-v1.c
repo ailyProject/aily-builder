@@ -92,7 +92,7 @@ static void disconnected(uint8_t reason){
 }
 static void connected(void){
  wifi_event_sta_connected_t event={0};size_t len=strnlen((char*)configuration.sta.ssid,32);
- memcpy(event.ssid,configuration.sta.ssid,len);event.ssid_len=len;memcpy(event.bssid,ap.bssid,6);event.channel=ap.channel;event.authmode=WIFI_AUTH_OPEN;event.aid=1;
+ memcpy(event.ssid,configuration.sta.ssid,len);event.ssid_len=len;memcpy(event.bssid,ap.bssid,6);event.channel=ap.channel;event.authmode=configuration.sta.password[0]?WIFI_AUTH_WPA2_PSK:WIFI_AUTH_OPEN;event.aid=1;
  (void)esp_event_post(WIFI_EVENT,WIFI_EVENT_STA_CONNECTED,&event,sizeof event,pdMS_TO_TICKS(100));
 }
 static void pump(void *unused){
@@ -191,7 +191,8 @@ esp_err_t __wrap_esp_wifi_set_config(wifi_interface_t interface,wifi_config_t *v
  if(!active())result=ESP_ERR_INVALID_STATE;
  else if(pending_valid||associated)result=ESP_ERR_WIFI_CONN;
  else if(!value->sta.ssid[0])result=ESP_ERR_INVALID_ARG;
- else if(value->sta.password[0]||value->sta.threshold.authmode!=WIFI_AUTH_OPEN||value->sta.bssid_set||value->sta.channel>1)result=ESP_ERR_NOT_SUPPORTED;
+ /* The virtual station keeps Arduino's credentials locally. AWF1 sends only the SSID. */
+ else if(value->sta.bssid_set||value->sta.channel>1)result=ESP_ERR_NOT_SUPPORTED;
  else configuration=*value;
  xSemaphoreGive(lock);return result;
 }
@@ -234,7 +235,7 @@ void __wrap_phy_bbpll_en_usb(bool enabled){(void)enabled;}
 esp_err_t __wrap_esp_wifi_get_protocol(wifi_interface_t interface,uint8_t *protocol){if(interface!=WIFI_IF_STA||!protocol)return ESP_ERR_INVALID_ARG;*protocol=WIFI_PROTOCOL_11B|WIFI_PROTOCOL_11G|WIFI_PROTOCOL_11N;return ESP_OK;}
 esp_err_t __wrap_esp_wifi_set_protocol(wifi_interface_t interface,uint8_t protocol){return interface==WIFI_IF_STA&&protocol==(WIFI_PROTOCOL_11B|WIFI_PROTOCOL_11G|WIFI_PROTOCOL_11N)?ESP_OK:ESP_ERR_NOT_SUPPORTED;}
 esp_err_t __wrap_esp_wifi_get_channel(uint8_t *primary,wifi_second_chan_t *secondary){if(!primary||!secondary)return ESP_ERR_INVALID_ARG;if(!associated)return ESP_ERR_WIFI_NOT_CONNECT;*primary=ap.channel;*secondary=WIFI_SECOND_CHAN_NONE;return ESP_OK;}
-esp_err_t __wrap_esp_wifi_sta_get_ap_info(wifi_ap_record_t *record){if(!record)return ESP_ERR_INVALID_ARG;if(!associated)return ESP_ERR_WIFI_NOT_CONNECT;memset(record,0,sizeof *record);memcpy(record->bssid,ap.bssid,6);memcpy(record->ssid,configuration.sta.ssid,32);record->primary=ap.channel;record->authmode=WIFI_AUTH_OPEN;return ESP_OK;}
+esp_err_t __wrap_esp_wifi_sta_get_ap_info(wifi_ap_record_t *record){if(!record)return ESP_ERR_INVALID_ARG;if(!associated)return ESP_ERR_WIFI_NOT_CONNECT;memset(record,0,sizeof *record);memcpy(record->bssid,ap.bssid,6);memcpy(record->ssid,configuration.sta.ssid,32);record->primary=ap.channel;record->authmode=configuration.sta.password[0]?WIFI_AUTH_WPA2_PSK:WIFI_AUTH_OPEN;return ESP_OK;}
 
 esp_err_t __wrap_esp_wifi_scan_start(const wifi_scan_config_t *config,bool block) { (void)config;(void)block;return ESP_ERR_NOT_SUPPORTED; }
 esp_err_t __wrap_esp_wifi_scan_get_ap_num(uint16_t *number) { (void)number;return ESP_ERR_NOT_SUPPORTED; }
