@@ -551,6 +551,21 @@ export class RecipeRunner {
       });
     }
 
+    // Windows binutils can fail to open a non-ASCII ELF path when the
+    // platform's size recipe appends "/..." to a native {build.path}.
+    if (
+      process.platform === 'win32' &&
+      /^recipe\.size(?:\..+)?\.pattern$/.test(recipeKey) &&
+      /(?:^|-)size(?:\.exe)?$/.test(executableBaseName(argv[0]))
+    ) {
+      for (let i = 1; i < argv.length; i++) {
+        const arg = argv[i];
+        if (arg.includes('/') && /^(?:[a-z]:[\\/]|[\\/]{2}).*\.elf$/i.test(arg)) {
+          argv[i] = win32.normalize(arg);
+        }
+      }
+    }
+
     const [executable, ...args] = argv;
     return {
       recipeKey,

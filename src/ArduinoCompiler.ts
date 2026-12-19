@@ -486,7 +486,9 @@ export class ArduinoCompiler {
       return undefined;
     });
     if (previous?.equals(bytes)) return;
-    if (copyFrom) await fs.copyFile(copyFrom, filename);
+    // Windows copyFile preserves the source mtime, so Ninja can miss a changed
+    // sketch with an old timestamp. Keep copyFile on POSIX to retain its mode.
+    if (copyFrom && process.platform !== 'win32') await fs.copyFile(copyFrom, filename);
     else await fs.writeFile(filename, bytes);
   }
 

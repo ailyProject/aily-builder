@@ -3,20 +3,27 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { setTimeout } from 'node:timers/promises';
 
-// Existing destinations can be briefly locked by another process on Windows.
-// Retry only replacement; never remove a valid destination to make it succeed.
+// A busy reader can reopen the file between timer ticks. Try a short burst
+// of asynchronous renames to catch the gap, then back off for longer locks.
+// Only retry the replacement, never remove the existing destination.
 const sharingErrors = new Set(['EPERM', 'EACCES', 'EBUSY']);
-const retryDelays = [5, 10, 20, 40, 80];
+const roundDelays = [0, 5, 10, 20, 40, 80];
+const attemptsPerRound = 12;
 
 async function replace(temporary: string, destination: string): Promise<void> {
-  for (let attempt = 0; ; attempt++) {
-    try { await native.rename(temporary, destination); return; }
-    catch (error) {
-      if (process.platform !== 'win32' || !sharingErrors.has((error as NodeJS.ErrnoException).code || '')
-        || attempt >= retryDelays.length) throw error;
-      await setTimeout(retryDelays[attempt]);
+  if (process.platform !== 'win32') return native.rename(temporary, destination);
+  let lastError: unknown;
+  for (const delay of roundDelays) {
+    if (delay) await setTimeout(delay);
+    for (let attempt = 0; attempt < attemptsPerRound; attempt++) {
+      try { await native.rename(temporary, destination); return; }
+      catch (error) {
+        if (!sharingErrors.has((error as NodeJS.ErrnoException).code || '')) throw error;
+        lastError = error;
+      }
     }
   }
+  throw lastError;
 }
 
 /** Readers see an old or new complete JSON record. The last replacement wins. */
