@@ -1287,13 +1287,21 @@ export class NinjaCompilationPipeline {
     return await this.cacheManager.clearAllCache();
   }
 
-  /**
-   * 从缓存中恢复对象文件
-   */
   private async refreshCacheContextFingerprint(verifiedArchiveFingerprint?: string): Promise<void> {
     const buildPath = process.env['BUILD_PATH'] || '';
     const hash = createHash('sha256');
     if (verifiedArchiveFingerprint) hash.update('verified-archive\0').update(verifiedArchiveFingerprint).update('\0');
+    // A same-path replacement may preserve old mtimes. Small libraries and
+    // fallback builds have no verified snapshot, so bind both Ninja outputs
+    // and the ordinary object cache to the actual library bytes here.
+    for (const dependency of this.dependencies) {
+      if (dependency.type !== 'library') continue;
+      const digest = verifiedArchiveFingerprint ? undefined
+        : await this.archiveCloudCacheManager.hashDependencySources(dependency, dependency.headerInputs);
+      hash.update('library\0').update(JSON.stringify([
+        dependency.name, dependency.path, dependency.includes, digest
+      ])).update('\0');
+    }
     const files = new Set<string>();
 
     for (const filePath of await this.collectReferencedBuildInputFiles()) {

@@ -592,8 +592,6 @@ export class ArchiveCloudCacheManager {
     const dependency = target.dependency;
     const observedInputs = target.dependencyType === 'library' && dependency.headerInputsScheme === LIBRARY_HEADER_INPUTS_SCHEME
       ? dependency.headerInputs : undefined;
-    const outsideRoot = (observedInputs || []).filter(([file, identity]) => identity !== null
-      && !this.isPathInside(file, dependency.path)).map(([file]) => file);
     // The verified envelope already includes every response, library input
     // and include directory. Add the ordered archive source list separately
     // so a change in which translation units are linked also changes the key.
@@ -601,7 +599,7 @@ export class ArchiveCloudCacheManager {
       ? this.sha256String(this.canonicalJson((target.dependency.includes || []).map(file =>
         verified.pathIdentity(file)
       )))
-      : await this.hashFiles([...await this.collectSourceFiles(dependency), ...outsideRoot], dependency.path || '');
+      : await this.hashDependencySources(dependency, observedInputs);
 
     const inputs: ArchiveBuildInputs = {
       schema: INPUT_SCHEMA,
@@ -726,6 +724,17 @@ export class ArchiveCloudCacheManager {
   private isCompiledSourceFile(filePath: string): boolean {
     const ext = path.extname(filePath).toLowerCase();
     return ext === '.c' || ext === '.cpp' || ext === '.s';
+  }
+
+  /** Also needed by build-local Ninja outputs below the archive cache threshold. */
+  async hashDependencySources(dependency: Dependency, observedInputs: Dependency['headerInputs']): Promise<string> {
+    const files = new Set(await this.collectSourceFiles(dependency));
+    // Include resolved fragments even when their suffix is outside the scan
+    // patterns (e.g. .inl). A lookup may also have observed a directory.
+    for (const [file, identity] of observedInputs || []) {
+      if (identity !== null && !files.has(file) && (await fs.stat(file)).isFile()) files.add(file);
+    }
+    return this.hashFiles([...files], dependency.path || '');
   }
 
   private async collectSourceFiles(dependency: Dependency): Promise<string[]> {
